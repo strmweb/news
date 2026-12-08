@@ -301,6 +301,92 @@
       font-variant-numeric: tabular-nums;
     }
 
+    /* Отдельный блок функции экспирации (не затрагивает остальной интерфейс) */
+    .expiry-module {
+      margin: 0 20px 14px;
+      background: var(--bg-panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 16px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .expiry-left {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .expiry-title {
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text-main);
+      margin-right: 4px;
+    }
+
+    .expiry-btn {
+      padding: 6px 11px;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .expiry-btn.is-selected {
+      background: rgba(56, 189, 248, 0.2);
+      border-color: var(--accent);
+      color: var(--accent);
+      font-weight: 600;
+    }
+
+    .expiry-clear-btn {
+      padding: 6px 10px;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .expiry-readout {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 12px;
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+
+    .expiry-dir-badge {
+      padding: 3px 8px;
+      border-radius: 5px;
+      font-weight: 700;
+      font-size: 12px;
+      letter-spacing: 0.3px;
+    }
+
+    .dir-long {
+      background: rgba(38, 166, 154, 0.2);
+      color: #4ade80;
+      border: 1px solid rgba(38, 166, 154, 0.5);
+    }
+
+    .dir-short {
+      background: rgba(239, 83, 80, 0.2);
+      color: #fca5a5;
+      border: 1px solid rgba(239, 83, 80, 0.5);
+    }
+
+    .dir-flat {
+      background: rgba(148, 163, 184, 0.16);
+      color: #cbd5e1;
+      border: 1px solid rgba(148, 163, 184, 0.35);
+    }
+
     .news-section {
       margin: 0 20px 20px;
       background: var(--bg-panel);
@@ -538,6 +624,25 @@
     <div class="tooltip" id="candleTooltip"></div>
   </div>
 </div>
+
+<!-- Изолированный модуль выбора экспирации (5m / 10m / 15m / 30m / 1h) -->
+<section class="expiry-module" id="expiryForecastModule" aria-label="Прогноз по экспирации">
+  <div class="expiry-left">
+    <span class="expiry-title">⏱ Экспирация:</span>
+    <button type="button" class="expiry-btn" data-expiry-min="5">5 минут</button>
+    <button type="button" class="expiry-btn" data-expiry-min="10">10 минут</button>
+    <button type="button" class="expiry-btn" data-expiry-min="15">15 минут</button>
+    <button type="button" class="expiry-btn" data-expiry-min="30">30 минут</button>
+    <button type="button" class="expiry-btn" data-expiry-min="60">1 час</button>
+    <button type="button" class="expiry-clear-btn" id="clearExpiryBtn" title="Сбросить выбранную экспирацию">Сброс</button>
+  </div>
+
+  <div class="expiry-readout" id="expiryReadout">
+    <span style="color: var(--text-muted);" id="expiryStatusText">Выберите срок экспирации для расчёта прогноза от точки входа</span>
+    <span class="expiry-dir-badge dir-flat" id="expiryDirectionBadge" style="display: none;">—</span>
+    <span id="expiryDetailsText" style="color: #cbd5e1;"></span>
+  </div>
+</section>
 
 <section class="news-section" id="marketNewsSection">
   <div class="news-header">
@@ -1435,6 +1540,217 @@
   let lastActiveScenario = SCENARIOS[0];
   let lastDayKey = "";
   let lastActiveIdx = 0;
+  let currentModelOffset = 0;
+  let currentDayData = null;
+  let currentLivePrice = null;
+  let currentKyivState = null;
+
+  /* ================= ИЗОЛИРОВАННЫЙ МОДУЛЬ ЭКСПИРАЦИИ (5м / 10м / 15м / 30м / 1ч) ================= */
+  const expiryState = {
+    minutes: null,         // 5 | 10 | 15 | 30 | 60 | null
+    entryPrice: null,
+    entryTimeStr: null,
+    entrySeconds: null,
+    entryCandleIdx: null,
+    lastEvaluatedKey: ""
+  };
+
+  function getScenarioStepDirectionAtIdx(scenario, idx, indices) {
+    if (!scenario || !indices) return 1;
+    const { idxAsiaStart, idxFFStart, idxLdnStart, idxLdnClose, idxNyStart, idxNyseOpen } = indices;
+
+    if (idx < idxFFStart) {
+      if (scenario.asiaMode === "range_sweep_low") return idx % 8 < 4 ? 1 : -1;
+      if (scenario.asiaMode === "range_sweep_high") return idx % 8 < 4 ? -1 : 1;
+      return 1;
+    }
+    if (idx < idxLdnStart) {
+      if (scenario.ffMode === "manip_down") return -1;
+      if (scenario.ffMode === "manip_up") return 1;
+      return -1;
+    }
+    if (idx < idxNyStart) {
+      if (scenario.ldnMode === "expansion_down") return -1;
+      return 1;
+    }
+    if (scenario.nyMode === "manip_and_impulse_up") {
+      return idx < idxNyseOpen + 3 ? -1 : 1;
+    }
+    if (scenario.nyMode === "manip_and_impulse_down") {
+      return idx < idxNyseOpen + 3 ? 1 : -1;
+    }
+    if (scenario.nyMode === "one_sided_up") {
+      return 1;
+    }
+    return idx < idxLdnClose ? 1 : -1;
+  }
+
+  function computeExpiryProjection() {
+    if (!expiryState.minutes || expiryState.entryPrice === null || !currentKyivState || !currentDayData) {
+      return null;
+    }
+
+    const pairCfg = getPairCfg();
+    const expMin = expiryState.minutes;
+    const stepsCount = Math.max(1, Math.round(expMin / 5));
+    const startIdx = Math.min(287, Math.max(0, expiryState.entryCandleIdx ?? Math.floor(expiryState.entrySeconds / 300)));
+    const endIdx = Math.min(287, startIdx + stepsCount);
+
+    let netDelta = 0;
+    const w = 1 / stepsCount;
+
+    for (let s = 1; s <= stepsCount; s++) {
+      const probeIdx = Math.min(287, startIdx + s);
+      const dirSign = getScenarioStepDirectionAtIdx(lastActiveScenario, probeIdx, currentDayData.indices);
+      const sessionWeight = (probeIdx >= currentDayData.indices.idxLdnStart && probeIdx <= currentDayData.indices.idxLdnClose)
+        ? 1.25
+        : (probeIdx >= currentDayData.indices.idxNyStart ? 1.30 : 0.85);
+      netDelta += dirSign * pairCfg.pip * 2.2 * sessionWeight * w * Math.sqrt(stepsCount);
+    }
+
+    // Учитываем локальный импульс последних свечей для приближения к реальному моменту
+    if (renderedCandles.length >= 3) {
+      const tail = renderedCandles.slice(-3);
+      const recentSlope = (tail[tail.length - 1].close - tail[0].close) * 0.25;
+      netDelta += recentSlope;
+    }
+
+    const projectedPrice = expiryState.entryPrice + netDelta;
+    const diff = projectedPrice - expiryState.entryPrice;
+    const threshold = pairCfg.pip * 0.65;
+
+    let signal = "FLAT";
+    let label = "ФЛЭТ / НЕЙТРАЛЬНО";
+    if (diff > threshold) {
+      signal = "LONG";
+      label = "ЛОНГ ↑";
+    } else if (diff < -threshold) {
+      signal = "SHORT";
+      label = "ШОРТ ↓";
+    }
+
+    const endSec = Math.min(86400, (expiryState.entrySeconds ?? currentKyivState.secondsSinceMidnight) + expMin * 60);
+    const endHh = String(Math.floor(endSec / 3600) % 24).padStart(2, "0");
+    const endMm = String(Math.floor((endSec % 3600) / 60)).padStart(2, "0");
+    const endSs = String(endSec % 60).padStart(2, "0");
+
+    return {
+      minutes: expMin,
+      signal,
+      label,
+      entryPrice: expiryState.entryPrice,
+      projectedPrice,
+      diff,
+      entryTimeStr: expiryState.entryTimeStr,
+      endTimeStr: `${endHh}:${endMm}:${endSs}`,
+      startIdx,
+      endIdx
+    };
+  }
+
+  function renderExpiryUI() {
+    const statusEl = document.getElementById("expiryStatusText");
+    const badgeEl = document.getElementById("expiryDirectionBadge");
+    const detailsEl = document.getElementById("expiryDetailsText");
+    const pairCfg = getPairCfg();
+
+    document.querySelectorAll(".expiry-btn").forEach(btn => {
+      const m = parseInt(btn.dataset.expiryMin, 10);
+      btn.classList.toggle("is-selected", expiryState.minutes === m);
+    });
+
+    if (!expiryState.minutes || expiryState.entryPrice === null) {
+      statusEl.textContent = "Выберите срок экспирации для расчёта прогноза от точки входа";
+      badgeEl.style.display = "none";
+      detailsEl.textContent = "";
+      return;
+    }
+
+    const proj = computeExpiryProjection();
+    if (!proj) return;
+
+    const expTextLabel = proj.minutes === 60 ? "1 час" : `${proj.minutes} минут`;
+    statusEl.textContent = `Экспирация ${expTextLabel} (${proj.entryTimeStr} → ${proj.endTimeStr}):`;
+
+    badgeEl.style.display = "inline-block";
+    badgeEl.textContent = proj.label;
+    badgeEl.className = "expiry-dir-badge " + (
+      proj.signal === "LONG" ? "dir-long" : (proj.signal === "SHORT" ? "dir-short" : "dir-flat")
+    );
+
+    const signStr = proj.diff >= 0 ? "+" : "";
+    detailsEl.textContent = `Вход: ${proj.entryPrice.toFixed(pairCfg.decimals)} → Цель: ${proj.projectedPrice.toFixed(pairCfg.decimals)} (${signStr}${proj.diff.toFixed(pairCfg.decimals)})`;
+  }
+
+  function drawExpiryOverlayOnChart(xForIdx, yForPrice, padLeft, plotW) {
+    if (!expiryState.minutes || expiryState.entryPrice === null || !currentKyivState) return;
+    const proj = computeExpiryProjection();
+    if (!proj) return;
+
+    const entryX = xForIdx(Math.min(287, (currentKyivState.secondsSinceMidnight / 300)));
+    const endX = xForIdx(Math.min(288, (currentKyivState.secondsSinceMidnight / 300) + (expiryState.minutes / 5)));
+    const entryY = yForPrice(proj.entryPrice);
+    const targetY = yForPrice(proj.projectedPrice);
+
+    const isLong = proj.signal === "LONG";
+    const isShort = proj.signal === "SHORT";
+    const strokeCol = isLong ? "#4ade80" : (isShort ? "#fca5a5" : "#cbd5e1");
+    const fillCol = isLong ? "rgba(38, 166, 154, 0.12)" : (isShort ? "rgba(239, 83, 80, 0.12)" : "rgba(148, 163, 184, 0.08)");
+
+    const clampedEndX = Math.min(padLeft + plotW, endX);
+    if (clampedEndX > entryX) {
+      ctx.fillStyle = fillCol;
+      ctx.fillRect(entryX, Math.min(entryY, targetY), clampedEndX - entryX, Math.max(4, Math.abs(targetY - entryY)));
+    }
+
+    ctx.save();
+    ctx.strokeStyle = strokeCol;
+    ctx.lineWidth = 1.6;
+    ctx.setLineDash([5, 3]);
+    ctx.beginPath();
+    ctx.moveTo(entryX, entryY);
+    ctx.lineTo(clampedEndX, targetY);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    ctx.fillStyle = strokeCol;
+    ctx.beginPath();
+    ctx.arc(entryX, entryY, 3.5, 0, Math.PI * 2);
+    ctx.arc(clampedEndX, targetY, 3.5, 0, Math.PI * 2);
+    ctx.fill();
+
+    ctx.font = "600 10px Inter, sans-serif";
+    const tagText = `EXP ${proj.minutes}m: ${proj.label}`;
+    ctx.fillText(tagText, Math.min(padLeft + plotW - 95, clampedEndX + 5), targetY - 5);
+    ctx.restore();
+  }
+
+  document.querySelectorAll(".expiry-btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const minVal = parseInt(btn.dataset.expiryMin, 10);
+      const refPrice = currentLivePrice ?? getPairCfg().defaultBase;
+      const refTime = currentKyivState ? currentKyivState.formattedTime : "--:--:--";
+      const refSec = currentKyivState ? currentKyivState.secondsSinceMidnight : 0;
+      const refIdx = currentKyivState ? Math.min(287, Math.floor(refSec / 300)) : 0;
+
+      expiryState.minutes = minVal;
+      expiryState.entryPrice = refPrice;
+      expiryState.entryTimeStr = refTime;
+      expiryState.entrySeconds = refSec;
+      expiryState.entryCandleIdx = refIdx;
+      renderExpiryUI();
+    });
+  });
+
+  document.getElementById("clearExpiryBtn").addEventListener("click", () => {
+    expiryState.minutes = null;
+    expiryState.entryPrice = null;
+    expiryState.entryTimeStr = null;
+    expiryState.entrySeconds = null;
+    expiryState.entryCandleIdx = null;
+    renderExpiryUI();
+  });
+  /* ============================================================================================ */
 
   function getKyivTimeObject(virtualNowMs) {
     const d = new Date(virtualNowMs);
@@ -1949,6 +2265,18 @@
       lastActiveScenario = scenario;
       lastDayKey = kyiv.dayKey;
       lastActiveIdx = activeCandleIdx;
+      currentModelOffset = modelOffset;
+      currentDayData = dayData;
+      currentLivePrice = liveCandle.close;
+      currentKyivState = kyiv;
+
+      if (expiryState.minutes) {
+        const evalKey = `${kyiv.dayKey}_${kyiv.hour}_${kyiv.minute}_${selectedPairKey}_${scenario.id}_${liveCandle.close.toFixed(pairCfg.decimals)}`;
+        if (evalKey !== expiryState.lastEvaluatedKey) {
+          expiryState.lastEvaluatedKey = evalKey;
+          renderExpiryUI();
+        }
+      }
 
       const priceEl = document.getElementById("livePrice");
       priceEl.textContent = liveCandle.close.toFixed(pairCfg.decimals);
@@ -2145,6 +2473,8 @@
         ctx.fillRect(cx - bodyW / 2, top, bodyW, h);
       });
 
+      drawExpiryOverlayOnChart(xForIdx, yForPrice, padLeft, plotW);
+
       const liveY = yForPrice(liveCandle.close);
       ctx.strokeStyle = liveCandle.close >= liveCandle.open ? "rgba(38, 166, 154, 0.7)" : "rgba(239, 83, 80, 0.7)";
       ctx.setLineDash([3, 3]);
@@ -2269,6 +2599,10 @@
     liveMarketState.candlesByIndex.clear();
     liveMarketState.isConnected = false;
     syncRealMarketData(true);
+    if (expiryState.minutes) {
+      expiryState.entryPrice = null;
+      renderExpiryUI();
+    }
   });
 
   document.getElementById("scenarioSelect").addEventListener("change", (e) => {
@@ -2276,6 +2610,9 @@
     liveHandoffAnchor = null;
     if (selectedScenarioId === "live_market") {
       syncRealMarketData(true);
+    }
+    if (expiryState.minutes) {
+      renderExpiryUI();
     }
   });
 

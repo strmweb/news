@@ -1314,25 +1314,30 @@
     };
   }
 
+  let fetchSeqId = 0;
+
   async function syncRealMarketData(force = false) {
+    const pairKeySnapshot = selectedPairKey;
     const pairCfg = getPairCfg();
     const now = Date.now();
-    const pairChanged = liveMarketState.lastPairFetched !== selectedPairKey;
+    const pairChanged = liveMarketState.lastPairFetched !== pairKeySnapshot;
     if (!force && !pairChanged && now - liveMarketState.lastFetchTime < 25000) return;
 
     liveMarketState.lastFetchTime = now;
-    liveMarketState.lastPairFetched = selectedPairKey;
+    liveMarketState.lastPairFetched = pairKeySnapshot;
+    const reqId = ++fetchSeqId;
 
     try {
       const kyivNow = getKyivTimeObject(Date.now());
-      liveMarketState.candlesByIndex.clear();
-      liveMarketState.dayKey = kyivNow.dayKey;
+      const nextCandles = new Map();
 
       if (pairCfg.isCompositeAvg) {
         const symbols = ["EURUSDT", "GBPUSDT", "AUDUSDT"];
         const responses = await Promise.all(
           symbols.map(sym => fetch(`https://api.binance.com/api/v3/klines?symbol=${sym}&interval=5m&limit=288`).then(r => r.ok ? r.json() : []))
         );
+
+        if (reqId !== fetchSeqId || selectedPairKey !== pairKeySnapshot) return;
 
         const perIdxValues = new Map();
         responses.forEach(klines => {
@@ -1366,12 +1371,14 @@
           const avgH = arr.reduce((s, x) => s + x.high, 0) / arr.length;
           const avgL = arr.reduce((s, x) => s + x.low, 0) / arr.length;
           const avgC = arr.reduce((s, x) => s + x.close, 0) / arr.length;
-          liveMarketState.candlesByIndex.set(idx, { open: avgO, high: avgH, low: avgL, close: avgC });
+          nextCandles.set(idx, { open: avgO, high: avgH, low: avgL, close: avgC });
         });
       } else {
         const resp = await fetch(`https://api.binance.com/api/v3/klines?symbol=${pairCfg.binanceSymbol}&interval=5m&limit=288`);
         if (!resp.ok) throw new Error("Network response error");
         const klines = await resp.json();
+
+        if (reqId !== fetchSeqId || selectedPairKey !== pairKeySnapshot) return;
 
         klines.forEach(k => {
           const openTimeMs = k[0];
@@ -1383,7 +1390,7 @@
               const hRaw = transformRawPrice(parseFloat(k[2]), pairCfg);
               const lRaw = transformRawPrice(parseFloat(k[3]), pairCfg);
               const c = transformRawPrice(parseFloat(k[4]), pairCfg);
-              liveMarketState.candlesByIndex.set(idx, {
+              nextCandles.set(idx, {
                 open: o,
                 high: Math.max(o, c, hRaw, lRaw),
                 low: Math.min(o, c, hRaw, lRaw),
@@ -1394,7 +1401,10 @@
         });
       }
 
+      liveMarketState.candlesByIndex = nextCandles;
+      liveMarketState.dayKey = kyivNow.dayKey;
       liveMarketState.isConnected = liveMarketState.candlesByIndex.size > 0;
+
       const currentIdx = Math.min(287, Math.floor(kyivNow.secondsSinceMidnight / 300));
       const analysis = analyzeRealTimeMarketPattern(kyivNow.dayKey, currentIdx, activeSessions, pairCfg);
       liveMarketState.detectedScenarioId = analysis.scenario.id;
@@ -1405,6 +1415,7 @@
         subEl.textContent = `Онлайн-поток ${pairCfg.label} подключен • Точный расчет DST бирж • M5 (288 свечей)`;
       }
     } catch (e) {
+      if (reqId !== fetchSeqId || selectedPairKey !== pairKeySnapshot) return;
       liveMarketState.isConnected = false;
       const kyivNow = getKyivTimeObject(Date.now());
       const fallbackIdx = hashString(`${kyivNow.dayKey}_${selectedPairKey}`) % SCENARIOS.length;
@@ -1478,7 +1489,7 @@
 
   function getScenarioForDay(dayKey, currentIdx) {
     if (selectedScenarioId === "live_market") {
-      if (speedMultiplier === 1 && liveMarketState.isConnected && liveMarketState.dayKey === dayKey) {
+      if (speedMultiplier === 1 && liveMarketState.isConnected && liveMarketState.dayKey === dayKey && liveMarketState.lastPairFetched === selectedPairKey) {
         const pairCfg = getPairCfg();
         const freshAnalysis = analyzeRealTimeMarketPattern(dayKey, currentIdx, activeSessions, pairCfg);
         liveMarketState.detectedScenarioId = freshAnalysis.scenario.id;
@@ -1781,335 +1792,342 @@
   }
 
   function renderFrame(nowMs) {
-    const dt = nowMs - lastRealTick;
-    lastRealTick = nowMs;
+    try {
+      const dt = nowMs - lastRealTick;
+      lastRealTick = nowMs;
 
-    if (speedMultiplier > 1) {
-      simOffsetMs += dt * (speedMultiplier - 1);
-    }
+      if (speedMultiplier > 1) {
+        simOffsetMs += dt * (speedMultiplier - 1);
+      }
 
-    const virtualNowMs = Date.now() + simOffsetMs;
-    const virtualDate = new Date(virtualNowMs);
-    const kyiv = getKyivTimeObject(virtualNowMs);
-    const pairCfg = getPairCfg();
+      const virtualNowMs = Date.now() + simOffsetMs;
+      const virtualDate = new Date(virtualNowMs);
+      const kyiv = getKyivTimeObject(virtualNowMs);
+      const pairCfg = getPairCfg();
 
-    if (speedMultiplier === 1) {
-      syncRealMarketData(false);
-    }
+      if (speedMultiplier === 1) {
+        syncRealMarketData(false);
+      }
 
-    activeSessions = computeExactSessionsForDate(virtualDate);
+      activeSessions = computeExactSessionsForDate(virtualDate);
 
-    document.getElementById("kyivClock").textContent = kyiv.formattedTime;
+      document.getElementById("kyivClock").textContent = kyiv.formattedTime;
 
-    const currentMin = kyiv.secondsSinceMidnight / 60;
-    const activeCandleIdx = Math.min(287, Math.floor(kyiv.secondsSinceMidnight / 300));
-    const candleProgress = (kyiv.secondsSinceMidnight % 300) / 300;
+      const currentMin = kyiv.secondsSinceMidnight / 60;
+      const activeCandleIdx = Math.min(287, Math.floor(kyiv.secondsSinceMidnight / 300));
+      const candleProgress = (kyiv.secondsSinceMidnight % 300) / 300;
 
-    const scenario = getScenarioForDay(kyiv.dayKey, activeCandleIdx);
-    updateSessionUI(currentMin, kyiv.secondsSinceMidnight, scenario, activeSessions);
+      const scenario = getScenarioForDay(kyiv.dayKey, activeCandleIdx);
+      updateSessionUI(currentMin, kyiv.secondsSinceMidnight, scenario, activeSessions);
 
-    const daySeed = hashString(`${kyiv.dayKey}_${selectedPairKey}`) % 200;
-    const basePrice = pairCfg.defaultBase + (daySeed - 100) * pairCfg.pip * 1.5;
-    const dayData = generateDayCandles(kyiv.dayKey, scenario, activeSessions, pairCfg, basePrice);
+      const daySeed = hashString(`${kyiv.dayKey}_${selectedPairKey}`) % 200;
+      const basePrice = pairCfg.defaultBase + (daySeed - 100) * pairCfg.pip * 1.5;
+      const dayData = generateDayCandles(kyiv.dayKey, scenario, activeSessions, pairCfg, basePrice);
 
-    const useLiveHybrid = speedMultiplier === 1 &&
-      liveMarketState.isConnected &&
-      liveMarketState.lastPairFetched === selectedPairKey &&
-      liveMarketState.dayKey === kyiv.dayKey;
+      const useLiveHybrid = speedMultiplier === 1 &&
+        liveMarketState.isConnected &&
+        liveMarketState.candlesByIndex.size > 0 &&
+        liveMarketState.lastPairFetched === selectedPairKey &&
+        liveMarketState.dayKey === kyiv.dayKey;
 
-    renderedCandles = [];
-    let modelOffset = 0;
+      renderedCandles = [];
+      let modelOffset = 0;
 
-    if (useLiveHybrid) {
-      const microTick = Math.sin(nowMs * 0.009) * pairCfg.tickAmp;
-      const currentRealC = liveMarketState.candlesByIndex.get(activeCandleIdx);
-      const anchorPrice = currentRealC
-        ? currentRealC.close + microTick
-        : Array.from(liveMarketState.candlesByIndex.values()).slice(-1)[0].close + microTick;
-      modelOffset = anchorPrice - dayData.candles[activeCandleIdx].close;
-    }
-
-    for (let i = 0; i <= activeCandleIdx; i++) {
-      const realC = useLiveHybrid ? liveMarketState.candlesByIndex.get(i) : null;
-      if (realC) {
-        if (i === activeCandleIdx) {
-          const microTick = Math.sin(nowMs * 0.009) * pairCfg.tickAmp;
-          const liveClose = realC.close + microTick;
-          renderedCandles.push({
-            index: i,
-            timeStr: dayData.candles[i].timeStr,
-            open: realC.open,
-            high: Math.max(realC.high, liveClose),
-            low: Math.min(realC.low, liveClose),
-            close: liveClose,
-            isLive: true
-          });
-        } else {
-          renderedCandles.push({
-            index: i,
-            timeStr: dayData.candles[i].timeStr,
-            open: realC.open,
-            high: realC.high,
-            low: realC.low,
-            close: realC.close
-          });
-        }
-      } else {
-        const c = dayData.candles[i];
-        const shiftedOpen = c.open + modelOffset;
-        const shiftedClose = c.close + modelOffset;
-        const shiftedHigh = c.high + modelOffset;
-        const shiftedLow = c.low + modelOffset;
-
-        if (i < activeCandleIdx) {
-          renderedCandles.push({
-            ...c,
-            open: shiftedOpen,
-            high: shiftedHigh,
-            low: shiftedLow,
-            close: shiftedClose
-          });
-        } else {
-          const microTick = Math.sin(nowMs * 0.009) * pairCfg.tickAmp + Math.cos(nowMs * 0.021) * (pairCfg.tickAmp * 0.75);
-          const interpClose = shiftedOpen + (shiftedClose - shiftedOpen) * candleProgress + microTick;
-          const liveHigh = Math.max(shiftedOpen, interpClose, shiftedOpen + (shiftedHigh - shiftedOpen) * candleProgress);
-          const liveLow = Math.min(shiftedOpen, interpClose, shiftedOpen - (shiftedOpen - shiftedLow) * candleProgress);
-          renderedCandles.push({
-            ...c,
-            open: shiftedOpen,
-            close: interpClose,
-            high: liveHigh,
-            low: liveLow,
-            isLive: true
-          });
+      if (useLiveHybrid) {
+        const microTick = Math.sin(nowMs * 0.009) * pairCfg.tickAmp;
+        const currentRealC = liveMarketState.candlesByIndex.get(activeCandleIdx);
+        const allVals = Array.from(liveMarketState.candlesByIndex.values());
+        const lastRealC = currentRealC || (allVals.length > 0 ? allVals[allVals.length - 1] : null);
+        if (lastRealC && dayData.candles[activeCandleIdx]) {
+          const anchorPrice = lastRealC.close + microTick;
+          modelOffset = anchorPrice - dayData.candles[activeCandleIdx].close;
         }
       }
-    }
 
-    const liveCandle = renderedCandles[renderedCandles.length - 1];
-    const priceEl = document.getElementById("livePrice");
-    priceEl.textContent = liveCandle.close.toFixed(pairCfg.decimals);
-    priceEl.style.color = liveCandle.close >= liveCandle.open ? "var(--bull)" : "var(--bear)";
+      for (let i = 0; i <= activeCandleIdx; i++) {
+        const realC = useLiveHybrid ? liveMarketState.candlesByIndex.get(i) : null;
+        if (realC) {
+          if (i === activeCandleIdx) {
+            const microTick = Math.sin(nowMs * 0.009) * pairCfg.tickAmp;
+            const liveClose = realC.close + microTick;
+            renderedCandles.push({
+              index: i,
+              timeStr: dayData.candles[i].timeStr,
+              open: realC.open,
+              high: Math.max(realC.high, liveClose),
+              low: Math.min(realC.low, liveClose),
+              close: liveClose,
+              isLive: true
+            });
+          } else {
+            renderedCandles.push({
+              index: i,
+              timeStr: dayData.candles[i].timeStr,
+              open: realC.open,
+              high: realC.high,
+              low: realC.low,
+              close: realC.close
+            });
+          }
+        } else {
+          const c = dayData.candles[i];
+          const shiftedOpen = c.open + modelOffset;
+          const shiftedClose = c.close + modelOffset;
+          const shiftedHigh = c.high + modelOffset;
+          const shiftedLow = c.low + modelOffset;
 
-    const width = container.clientWidth;
-    const height = container.clientHeight;
-    ctx.clearRect(0, 0, width, height);
+          if (i < activeCandleIdx) {
+            renderedCandles.push({
+              ...c,
+              open: shiftedOpen,
+              high: shiftedHigh,
+              low: shiftedLow,
+              close: shiftedClose
+            });
+          } else {
+            const microTick = Math.sin(nowMs * 0.009) * pairCfg.tickAmp + Math.cos(nowMs * 0.021) * (pairCfg.tickAmp * 0.75);
+            const interpClose = shiftedOpen + (shiftedClose - shiftedOpen) * candleProgress + microTick;
+            const liveHigh = Math.max(shiftedOpen, interpClose, shiftedOpen + (shiftedHigh - shiftedOpen) * candleProgress);
+            const liveLow = Math.min(shiftedOpen, interpClose, shiftedOpen - (shiftedOpen - shiftedLow) * candleProgress);
+            renderedCandles.push({
+              ...c,
+              open: shiftedOpen,
+              close: interpClose,
+              high: liveHigh,
+              low: liveLow,
+              isLive: true
+            });
+          }
+        }
+      }
 
-    const padLeft = 16;
-    const padRight = 76;
-    const padTop = 28;
-    const padBottom = 30;
-    const plotW = width - padLeft - padRight;
-    const plotH = height - padTop - padBottom;
+      const liveCandle = renderedCandles[renderedCandles.length - 1];
+      const priceEl = document.getElementById("livePrice");
+      priceEl.textContent = liveCandle.close.toFixed(pairCfg.decimals);
+      priceEl.style.color = liveCandle.close >= liveCandle.open ? "var(--bull)" : "var(--bear)";
 
-    let minP = Infinity, maxP = -Infinity;
-    renderedCandles.forEach(c => {
-      if (c.low < minP) minP = c.low;
-      if (c.high > maxP) maxP = c.high;
-    });
-    dayData.candles.forEach(c => {
-      const lo = c.low + modelOffset;
-      const hi = c.high + modelOffset;
-      if (lo < minP) minP = lo;
-      if (hi > maxP) maxP = hi;
-    });
+      const width = container.clientWidth;
+      const height = container.clientHeight;
+      ctx.clearRect(0, 0, width, height);
 
-    const marginP = (maxP - minP) * 0.12 || pairCfg.pip * 10;
-    minP -= marginP;
-    maxP += marginP;
+      const padLeft = 16;
+      const padRight = 76;
+      const padTop = 28;
+      const padBottom = 30;
+      const plotW = width - padLeft - padRight;
+      const plotH = height - padTop - padBottom;
 
-    const xForIdx = idx => padLeft + (idx / 288) * plotW;
-    const yForPrice = p => padTop + ((maxP - p) / (maxP - minP)) * plotH;
+      let minP = Infinity, maxP = -Infinity;
+      renderedCandles.forEach(c => {
+        if (c.low < minP) minP = c.low;
+        if (c.high > maxP) maxP = c.high;
+      });
+      dayData.candles.forEach(c => {
+        const lo = c.low + modelOffset;
+        const hi = c.high + modelOffset;
+        if (lo < minP) minP = lo;
+        if (hi > maxP) maxP = hi;
+      });
 
-    chartGeometry = { padLeft, padRight, padTop, padBottom, plotW, plotH, minP, maxP, xForIdx, yForPrice };
+      const marginP = (maxP - minP) * 0.12 || pairCfg.pip * 10;
+      minP -= marginP;
+      maxP += marginP;
 
-    const { idxAsiaStart, idxFFStart, idxLdnStart, idxLdnClose, idxNyStart, idxNyseOpen } = dayData.indices;
+      const xForIdx = idx => padLeft + (idx / 288) * plotW;
+      const yForPrice = p => padTop + ((maxP - p) / (maxP - minP)) * plotH;
 
-    const drawSessionBg = (startIdx, endIdx, fill, border, label) => {
-      const x1 = xForIdx(startIdx);
-      const x2 = xForIdx(endIdx);
-      ctx.fillStyle = fill;
-      ctx.fillRect(x1, padTop, x2 - x1, plotH);
+      chartGeometry = { padLeft, padRight, padTop, padBottom, plotW, plotH, minP, maxP, xForIdx, yForPrice };
 
-      ctx.strokeStyle = border;
-      ctx.setLineDash([4, 4]);
+      const { idxAsiaStart, idxFFStart, idxLdnStart, idxLdnClose, idxNyStart, idxNyseOpen } = dayData.indices;
+
+      const drawSessionBg = (startIdx, endIdx, fill, border, label) => {
+        const x1 = xForIdx(startIdx);
+        const x2 = xForIdx(endIdx);
+        ctx.fillStyle = fill;
+        ctx.fillRect(x1, padTop, x2 - x1, plotH);
+
+        ctx.strokeStyle = border;
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.moveTo(x1, padTop);
+        ctx.lineTo(x1, padTop + plotH);
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        ctx.fillStyle = border;
+        ctx.font = "600 11px Inter, sans-serif";
+        ctx.fillText(label, x1 + 6, padTop + 15);
+      };
+
+      drawSessionBg(idxAsiaStart, idxLdnStart, "rgba(59, 130, 246, 0.05)", "rgba(59, 130, 246, 0.55)", `АЗИЯ (${formatMinsToHHMM(activeSessions.asia.startMin)})`);
+      drawSessionBg(idxFFStart, idxLdnStart,   "rgba(245, 158, 11, 0.09)", "rgba(245, 158, 11, 0.75)", `ФФ (${formatMinsToHHMM(activeSessions.frankfurt.startMin)})`);
+      drawSessionBg(idxLdnStart, idxLdnClose,  "rgba(16, 185, 129, 0.05)", "rgba(16, 185, 129, 0.55)", `ЛОНДОН (${formatMinsToHHMM(activeSessions.london.startMin)})`);
+      drawSessionBg(idxNyStart, 288,           "rgba(239, 68, 68, 0.05)",  "rgba(239, 68, 68, 0.55)",  `НЬЮ-ЙОРК (${formatMinsToHHMM(activeSessions.ny.startMin)})`);
+
+      const xNyse = xForIdx(idxNyseOpen);
+      ctx.strokeStyle = "rgba(251, 191, 36, 0.45)";
+      ctx.setLineDash([2, 3]);
       ctx.beginPath();
-      ctx.moveTo(x1, padTop);
-      ctx.lineTo(x1, padTop + plotH);
+      ctx.moveTo(xNyse, padTop + 20);
+      ctx.lineTo(xNyse, padTop + plotH);
       ctx.stroke();
       ctx.setLineDash([]);
+      ctx.fillStyle = "rgba(251, 191, 36, 0.85)";
+      ctx.font = "600 10px Inter, sans-serif";
+      ctx.fillText(`NYSE (${formatMinsToHHMM(activeSessions.ny.nyseOpenMin)})`, xNyse + 4, padTop + 28);
 
-      ctx.fillStyle = border;
-      ctx.font = "600 11px Inter, sans-serif";
-      ctx.fillText(label, x1 + 6, padTop + 15);
-    };
-
-    drawSessionBg(idxAsiaStart, idxLdnStart, "rgba(59, 130, 246, 0.05)", "rgba(59, 130, 246, 0.55)", `АЗИЯ (${formatMinsToHHMM(activeSessions.asia.startMin)})`);
-    drawSessionBg(idxFFStart, idxLdnStart,   "rgba(245, 158, 11, 0.09)", "rgba(245, 158, 11, 0.75)", `ФФ (${formatMinsToHHMM(activeSessions.frankfurt.startMin)})`);
-    drawSessionBg(idxLdnStart, idxLdnClose,  "rgba(16, 185, 129, 0.05)", "rgba(16, 185, 129, 0.55)", `ЛОНДОН (${formatMinsToHHMM(activeSessions.london.startMin)})`);
-    drawSessionBg(idxNyStart, 288,           "rgba(239, 68, 68, 0.05)",  "rgba(239, 68, 68, 0.55)",  `НЬЮ-ЙОРК (${formatMinsToHHMM(activeSessions.ny.startMin)})`);
-
-    const xNyse = xForIdx(idxNyseOpen);
-    ctx.strokeStyle = "rgba(251, 191, 36, 0.45)";
-    ctx.setLineDash([2, 3]);
-    ctx.beginPath();
-    ctx.moveTo(xNyse, padTop + 20);
-    ctx.lineTo(xNyse, padTop + plotH);
-    ctx.stroke();
-    ctx.setLineDash([]);
-    ctx.fillStyle = "rgba(251, 191, 36, 0.85)";
-    ctx.font = "600 10px Inter, sans-serif";
-    ctx.fillText(`NYSE (${formatMinsToHHMM(activeSessions.ny.nyseOpenMin)})`, xNyse + 4, padTop + 28);
-
-    ctx.strokeStyle = "rgba(148, 163, 184, 0.09)";
-    ctx.fillStyle = "#8b98b0";
-    ctx.font = "11px monospace";
-    const gridSteps = 7;
-    for (let g = 0; g <= gridSteps; g++) {
-      const p = minP + ((maxP - minP) * g) / gridSteps;
-      const y = yForPrice(p);
-      ctx.beginPath();
-      ctx.moveTo(padLeft, y);
-      ctx.lineTo(padLeft + plotW, y);
-      ctx.stroke();
-      ctx.fillText(p.toFixed(pairCfg.decimals), padLeft + plotW + 8, y + 4);
-    }
-
-    for (let h = 0; h <= 24; h += 2) {
-      const idx = (h * 60) / 5;
-      const x = xForIdx(idx);
-      ctx.strokeStyle = "rgba(148, 163, 184, 0.07)";
-      ctx.beginPath();
-      ctx.moveTo(x, padTop);
-      ctx.lineTo(x, padTop + plotH);
-      ctx.stroke();
-
+      ctx.strokeStyle = "rgba(148, 163, 184, 0.09)";
       ctx.fillStyle = "#8b98b0";
       ctx.font = "11px monospace";
-      const label = `${String(h).padStart(2, "0")}:00`;
-      ctx.fillText(label, x - 14, padTop + plotH + 18);
-    }
-
-    if (activeCandleIdx >= idxAsiaStart + 4) {
-      const box = dayData.asiaBox;
-      let aHigh = -Infinity, aLow = Infinity;
-      for (let i = box.startIdx; i <= Math.min(box.endIdx, activeCandleIdx); i++) {
-        if (renderedCandles[i]) {
-          if (renderedCandles[i].high > aHigh) aHigh = renderedCandles[i].high;
-          if (renderedCandles[i].low < aLow) aLow = renderedCandles[i].low;
-        }
-      }
-      if (aHigh > -Infinity) {
-        const x1 = xForIdx(box.startIdx);
-        const x2 = xForIdx(Math.min(box.endIdx, activeCandleIdx));
-        const y1 = yForPrice(aHigh);
-        const y2 = yForPrice(aLow);
-        ctx.fillStyle = "rgba(56, 189, 248, 0.14)";
-        ctx.fillRect(x1, y1, x2 - x1, y2 - y1);
-        ctx.strokeStyle = "rgba(56, 189, 248, 0.5)";
-        ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
-
-        ctx.fillStyle = "#7dd3fc";
-        ctx.font = "600 10px Inter, sans-serif";
-        ctx.fillText("Зона АЛ (Asian Range)", x1 + 6, y1 - 5);
-      }
-    }
-
-    if (activeCandleIdx >= idxFFStart + 2) {
-      const ff = dayData.ffBox;
-      let fHigh = -Infinity, fLow = Infinity;
-      for (let i = ff.startIdx; i <= Math.min(ff.endIdx, activeCandleIdx); i++) {
-        if (renderedCandles[i]) {
-          if (renderedCandles[i].high > fHigh) fHigh = renderedCandles[i].high;
-          if (renderedCandles[i].low < fLow) fLow = renderedCandles[i].low;
-        }
-      }
-      if (fHigh > -Infinity) {
-        const x1 = xForIdx(ff.startIdx);
-        const x2 = xForIdx(Math.min(ff.endIdx, activeCandleIdx));
-        const y1 = yForPrice(fHigh);
-        const y2 = yForPrice(fLow);
-        ctx.fillStyle = "rgba(245, 158, 11, 0.18)";
-        ctx.fillRect(x1, y1, x2 - x1, y2 - y1);
-        ctx.strokeStyle = "rgba(245, 158, 11, 0.75)";
-        ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
-
-        ctx.fillStyle = "#fbbf24";
-        ctx.font = "600 10px Inter, sans-serif";
-        ctx.fillText("Манипуляция (ФФ)", x1 - 12, y2 + 13);
-      }
-    }
-
-    if (dayData.nyManipZone && activeCandleIdx >= dayData.nyManipZone.startIdx) {
-      const nz = dayData.nyManipZone;
-      const x1 = xForIdx(nz.startIdx);
-      const x2 = xForIdx(Math.min(nz.endIdx, activeCandleIdx));
-      const y1 = yForPrice(nz.high + modelOffset);
-      const y2 = yForPrice(nz.low + modelOffset);
-      ctx.fillStyle = "rgba(244, 63, 94, 0.20)";
-      ctx.fillRect(x1, y1, x2 - x1, y2 - y1);
-      ctx.strokeStyle = "rgba(244, 63, 94, 0.8)";
-      ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
-
-      ctx.fillStyle = "#fda4af";
-      ctx.font = "600 10px Inter, sans-serif";
-      ctx.fillText("Манипуляция НЙ", x1, y2 + 13);
-    }
-
-    const candleSlotW = plotW / 288;
-    const bodyW = Math.max(1.8, candleSlotW * 0.68);
-
-    renderedCandles.forEach(c => {
-      const cx = xForIdx(c.index + 0.5);
-      const yOpen = yForPrice(c.open);
-      const yClose = yForPrice(c.close);
-      const yHigh = yForPrice(c.high);
-      const yLow = yForPrice(c.low);
-
-      const isBull = c.close >= c.open;
-      const color = isBull ? "#26a69a" : "#ef5350";
-
-      ctx.strokeStyle = color;
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(cx, yHigh);
-      ctx.lineTo(cx, yLow);
-      ctx.stroke();
-
-      ctx.fillStyle = color;
-      const top = Math.min(yOpen, yClose);
-      const h = Math.max(1.5, Math.abs(yClose - yOpen));
-      ctx.fillRect(cx - bodyW / 2, top, bodyW, h);
-    });
-
-    const liveY = yForPrice(liveCandle.close);
-    ctx.strokeStyle = liveCandle.close >= liveCandle.open ? "rgba(38, 166, 154, 0.7)" : "rgba(239, 83, 80, 0.7)";
-    ctx.setLineDash([3, 3]);
-    ctx.beginPath();
-    ctx.moveTo(padLeft, liveY);
-    ctx.lineTo(padLeft + plotW, liveY);
-    ctx.stroke();
-    ctx.setLineDash([]);
-
-    ctx.fillStyle = liveCandle.close >= liveCandle.open ? "#26a69a" : "#ef5350";
-    ctx.fillRect(padLeft + plotW + 2, liveY - 10, padRight - 4, 20);
-    ctx.fillStyle = "#ffffff";
-    ctx.font = "bold 11px monospace";
-    ctx.fillText(liveCandle.close.toFixed(pairCfg.decimals), padLeft + plotW + 6, liveY + 4);
-
-    if (hoverMouse && chartGeometry) {
-      const { x, y } = hoverMouse;
-      if (x >= padLeft && x <= padLeft + plotW && y >= padTop && y <= padTop + plotH) {
-        ctx.strokeStyle = "rgba(226, 232, 240, 0.35)";
-        ctx.setLineDash([3, 3]);
+      const gridSteps = 7;
+      for (let g = 0; g <= gridSteps; g++) {
+        const p = minP + ((maxP - minP) * g) / gridSteps;
+        const y = yForPrice(p);
         ctx.beginPath();
-        ctx.moveTo(x, padTop);
-        ctx.lineTo(x, padTop + plotH);
         ctx.moveTo(padLeft, y);
         ctx.lineTo(padLeft + plotW, y);
         ctx.stroke();
-        ctx.setLineDash([]);
+        ctx.fillText(p.toFixed(pairCfg.decimals), padLeft + plotW + 8, y + 4);
       }
+
+      for (let h = 0; h <= 24; h += 2) {
+        const idx = (h * 60) / 5;
+        const x = xForIdx(idx);
+        ctx.strokeStyle = "rgba(148, 163, 184, 0.07)";
+        ctx.beginPath();
+        ctx.moveTo(x, padTop);
+        ctx.lineTo(x, padTop + plotH);
+        ctx.stroke();
+
+        ctx.fillStyle = "#8b98b0";
+        ctx.font = "11px monospace";
+        const label = `${String(h).padStart(2, "0")}:00`;
+        ctx.fillText(label, x - 14, padTop + plotH + 18);
+      }
+
+      if (activeCandleIdx >= idxAsiaStart + 4) {
+        const box = dayData.asiaBox;
+        let aHigh = -Infinity, aLow = Infinity;
+        for (let i = box.startIdx; i <= Math.min(box.endIdx, activeCandleIdx); i++) {
+          if (renderedCandles[i]) {
+            if (renderedCandles[i].high > aHigh) aHigh = renderedCandles[i].high;
+            if (renderedCandles[i].low < aLow) aLow = renderedCandles[i].low;
+          }
+        }
+        if (aHigh > -Infinity) {
+          const x1 = xForIdx(box.startIdx);
+          const x2 = xForIdx(Math.min(box.endIdx, activeCandleIdx));
+          const y1 = yForPrice(aHigh);
+          const y2 = yForPrice(aLow);
+          ctx.fillStyle = "rgba(56, 189, 248, 0.14)";
+          ctx.fillRect(x1, y1, x2 - x1, y2 - y1);
+          ctx.strokeStyle = "rgba(56, 189, 248, 0.5)";
+          ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+
+          ctx.fillStyle = "#7dd3fc";
+          ctx.font = "600 10px Inter, sans-serif";
+          ctx.fillText("Зона АЛ (Asian Range)", x1 + 6, y1 - 5);
+        }
+      }
+
+      if (activeCandleIdx >= idxFFStart + 2) {
+        const ff = dayData.ffBox;
+        let fHigh = -Infinity, fLow = Infinity;
+        for (let i = ff.startIdx; i <= Math.min(ff.endIdx, activeCandleIdx); i++) {
+          if (renderedCandles[i]) {
+            if (renderedCandles[i].high > fHigh) fHigh = renderedCandles[i].high;
+            if (renderedCandles[i].low < fLow) fLow = renderedCandles[i].low;
+          }
+        }
+        if (fHigh > -Infinity) {
+          const x1 = xForIdx(ff.startIdx);
+          const x2 = xForIdx(Math.min(ff.endIdx, activeCandleIdx));
+          const y1 = yForPrice(fHigh);
+          const y2 = yForPrice(fLow);
+          ctx.fillStyle = "rgba(245, 158, 11, 0.18)";
+          ctx.fillRect(x1, y1, x2 - x1, y2 - y1);
+          ctx.strokeStyle = "rgba(245, 158, 11, 0.75)";
+          ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+
+          ctx.fillStyle = "#fbbf24";
+          ctx.font = "600 10px Inter, sans-serif";
+          ctx.fillText("Манипуляция (ФФ)", x1 - 12, y2 + 13);
+        }
+      }
+
+      if (dayData.nyManipZone && activeCandleIdx >= dayData.nyManipZone.startIdx) {
+        const nz = dayData.nyManipZone;
+        const x1 = xForIdx(nz.startIdx);
+        const x2 = xForIdx(Math.min(nz.endIdx, activeCandleIdx));
+        const y1 = yForPrice(nz.high + modelOffset);
+        const y2 = yForPrice(nz.low + modelOffset);
+        ctx.fillStyle = "rgba(244, 63, 94, 0.20)";
+        ctx.fillRect(x1, y1, x2 - x1, y2 - y1);
+        ctx.strokeStyle = "rgba(244, 63, 94, 0.8)";
+        ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+
+        ctx.fillStyle = "#fda4af";
+        ctx.font = "600 10px Inter, sans-serif";
+        ctx.fillText("Манипуляция НЙ", x1, y2 + 13);
+      }
+
+      const candleSlotW = plotW / 288;
+      const bodyW = Math.max(1.8, candleSlotW * 0.68);
+
+      renderedCandles.forEach(c => {
+        const cx = xForIdx(c.index + 0.5);
+        const yOpen = yForPrice(c.open);
+        const yClose = yForPrice(c.close);
+        const yHigh = yForPrice(c.high);
+        const yLow = yForPrice(c.low);
+
+        const isBull = c.close >= c.open;
+        const color = isBull ? "#26a69a" : "#ef5350";
+
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(cx, yHigh);
+        ctx.lineTo(cx, yLow);
+        ctx.stroke();
+
+        ctx.fillStyle = color;
+        const top = Math.min(yOpen, yClose);
+        const h = Math.max(1.5, Math.abs(yClose - yOpen));
+        ctx.fillRect(cx - bodyW / 2, top, bodyW, h);
+      });
+
+      const liveY = yForPrice(liveCandle.close);
+      ctx.strokeStyle = liveCandle.close >= liveCandle.open ? "rgba(38, 166, 154, 0.7)" : "rgba(239, 83, 80, 0.7)";
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(padLeft, liveY);
+      ctx.lineTo(padLeft + plotW, liveY);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.fillStyle = liveCandle.close >= liveCandle.open ? "#26a69a" : "#ef5350";
+      ctx.fillRect(padLeft + plotW + 2, liveY - 10, padRight - 4, 20);
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "bold 11px monospace";
+      ctx.fillText(liveCandle.close.toFixed(pairCfg.decimals), padLeft + plotW + 6, liveY + 4);
+
+      if (hoverMouse && chartGeometry) {
+        const { x, y } = hoverMouse;
+        if (x >= padLeft && x <= padLeft + plotW && y >= padTop && y <= padTop + plotH) {
+          ctx.strokeStyle = "rgba(226, 232, 240, 0.35)";
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath();
+          ctx.moveTo(x, padTop);
+          ctx.lineTo(x, padTop + plotH);
+          ctx.moveTo(padLeft, y);
+          ctx.lineTo(padLeft + plotW, y);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+      }
+    } catch (err) {
+      // Игнорируем единичный сбой кадра при переключении пары, чтобы не останавливать цикл
     }
 
     requestAnimationFrame(renderFrame);
@@ -2202,6 +2220,8 @@
 
   document.getElementById("pairSelect").addEventListener("change", (e) => {
     selectedPairKey = e.target.value;
+    liveMarketState.candlesByIndex.clear();
+    liveMarketState.isConnected = false;
     syncRealMarketData(true);
   });
 

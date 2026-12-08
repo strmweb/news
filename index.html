@@ -1169,7 +1169,6 @@
     dayKey: ""
   };
 
-  // Фиксируем уже отрисованные свечи из Live при переходе на ускорение, чтобы левая часть графика не перерисовывалась
   let liveHandoffAnchor = null;
 
   function captureLiveHandoffIfNeeded(prevSpeed, nextSpeed, currentCandlesList, scenario, dayKey, activeCandleIdx, pairKey) {
@@ -1831,6 +1830,7 @@
       const dayData = generateDayCandles(kyiv.dayKey, scenario, activeSessions, pairCfg, basePrice);
 
       const useLiveHybrid = speedMultiplier === 1 &&
+        selectedScenarioId === "live_market" &&
         liveMarketState.isConnected &&
         liveMarketState.candlesByIndex.size > 0 &&
         liveMarketState.lastPairFetched === selectedPairKey &&
@@ -1859,6 +1859,12 @@
         const anchorIdx = Math.min(287, Math.max(0, liveHandoffAnchor.candleIdx));
         const anchorModelPrice = dayData.candles[anchorIdx] ? dayData.candles[anchorIdx].close : basePrice;
         modelOffset = liveHandoffAnchor.price - anchorModelPrice;
+      } else if (speedMultiplier === 1 && selectedScenarioId !== "live_market" && liveMarketState.isConnected && liveMarketState.candlesByIndex.size > 0) {
+        const allVals = Array.from(liveMarketState.candlesByIndex.values());
+        const latestReal = liveMarketState.candlesByIndex.get(activeCandleIdx) || allVals[allVals.length - 1];
+        if (latestReal && dayData.candles[activeCandleIdx]) {
+          modelOffset = latestReal.close - dayData.candles[activeCandleIdx].close;
+        }
       }
 
       for (let i = 0; i <= activeCandleIdx; i++) {

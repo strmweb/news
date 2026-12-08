@@ -1169,19 +1169,20 @@
     dayKey: ""
   };
 
-  // Точка передачи из 1x Live в ускорение (60x / 600x / 3600x), чтобы движение продолжалось от текущей ситуации Live
+  // Фиксируем уже отрисованные свечи из Live при переходе на ускорение, чтобы левая часть графика не перерисовывалась
   let liveHandoffAnchor = null;
 
-  function captureLiveHandoffIfNeeded(prevSpeed, nextSpeed, currentLiveCandle, scenario, dayKey, activeCandleIdx, pairKey) {
-    if (prevSpeed === 1 && nextSpeed > 1 && currentLiveCandle) {
+  function captureLiveHandoffIfNeeded(prevSpeed, nextSpeed, currentCandlesList, scenario, dayKey, activeCandleIdx, pairKey) {
+    if (prevSpeed === 1 && nextSpeed > 1 && Array.isArray(currentCandlesList) && currentCandlesList.length > 0) {
+      const lastC = currentCandlesList[currentCandlesList.length - 1];
       liveHandoffAnchor = {
         pairKey,
         dayKey,
         candleIdx: activeCandleIdx,
-        price: currentLiveCandle.close,
+        price: lastC.close,
         scenarioId: scenario.id,
         scenarioName: scenario.name,
-        isShort: scenario.id === "classic_bear"
+        frozenCandles: currentCandlesList.map(c => ({ ...c, isLive: false }))
       };
     } else if (nextSpeed === 1) {
       liveHandoffAnchor = null;
@@ -1432,7 +1433,6 @@
   let simOffsetMs = 0;
   let lastRealTick = performance.now();
   let selectedScenarioId = "live_market";
-  let lastRenderedCandle = null;
   let lastActiveScenario = SCENARIOS[0];
   let lastDayKey = "";
   let lastActiveIdx = 0;
@@ -1836,6 +1836,13 @@
         liveMarketState.lastPairFetched === selectedPairKey &&
         liveMarketState.dayKey === kyiv.dayKey;
 
+      const useFrozenHandoff = speedMultiplier > 1 &&
+        liveHandoffAnchor &&
+        liveHandoffAnchor.pairKey === selectedPairKey &&
+        liveHandoffAnchor.dayKey === kyiv.dayKey &&
+        Array.isArray(liveHandoffAnchor.frozenCandles) &&
+        liveHandoffAnchor.frozenCandles.length > 0;
+
       renderedCandles = [];
       let modelOffset = 0;
 
@@ -1848,13 +1855,31 @@
           const anchorPrice = lastRealC.close + microTick;
           modelOffset = anchorPrice - dayData.candles[activeCandleIdx].close;
         }
-      } else if (speedMultiplier > 1 && liveHandoffAnchor && liveHandoffAnchor.pairKey === selectedPairKey && liveHandoffAnchor.dayKey === kyiv.dayKey) {
+      } else if (useFrozenHandoff) {
         const anchorIdx = Math.min(287, Math.max(0, liveHandoffAnchor.candleIdx));
         const anchorModelPrice = dayData.candles[anchorIdx] ? dayData.candles[anchorIdx].close : basePrice;
         modelOffset = liveHandoffAnchor.price - anchorModelPrice;
       }
 
       for (let i = 0; i <= activeCandleIdx; i++) {
+        if (useFrozenHandoff && i < liveHandoffAnchor.frozenCandles.length) {
+          const fc = liveHandoffAnchor.frozenCandles[i];
+          if (i === activeCandleIdx) {
+            const microTick = Math.sin(nowMs * 0.009) * pairCfg.tickAmp;
+            const liveClose = fc.close + microTick;
+            renderedCandles.push({
+              ...fc,
+              close: liveClose,
+              high: Math.max(fc.high, liveClose),
+              low: Math.min(fc.low, liveClose),
+              isLive: true
+            });
+          } else {
+            renderedCandles.push({ ...fc, isLive: false });
+          }
+          continue;
+        }
+
         const realC = useLiveHybrid ? liveMarketState.candlesByIndex.get(i) : null;
         if (realC) {
           if (i === activeCandleIdx) {
@@ -1881,10 +1906,13 @@
           }
         } else {
           const c = dayData.candles[i];
-          const shiftedOpen = c.open + modelOffset;
+          const prevRendered = renderedCandles.length > 0 ? renderedCandles[renderedCandles.length - 1] : null;
+          const shiftedOpen = (useFrozenHandoff && prevRendered && i > liveHandoffAnchor.candleIdx)
+            ? prevRendered.close
+            : (c.open + modelOffset);
           const shiftedClose = c.close + modelOffset;
-          const shiftedHigh = c.high + modelOffset;
-          const shiftedLow = c.low + modelOffset;
+          const shiftedHigh = Math.max(shiftedOpen, c.high + modelOffset);
+          const shiftedLow = Math.min(shiftedOpen, c.low + modelOffset);
 
           if (i < activeCandleIdx) {
             renderedCandles.push({
@@ -1912,7 +1940,6 @@
       }
 
       const liveCandle = renderedCandles[renderedCandles.length - 1];
-      lastRenderedCandle = liveCandle;
       lastActiveScenario = scenario;
       lastDayKey = kyiv.dayKey;
       lastActiveIdx = activeCandleIdx;
@@ -2213,7 +2240,7 @@
     btn.addEventListener("click", () => {
       const prevSpeed = speedMultiplier;
       const nextSpeed = parseInt(btn.dataset.speed, 10);
-      captureLiveHandoffIfNeeded(prevSpeed, nextSpeed, lastRenderedCandle, lastActiveScenario, lastDayKey, lastActiveIdx, selectedPairKey);
+      captureLiveHandoffIfNeeded(prevSpeed, nextSpeed, renderedCandles, lastActiveScenario, lastDayKey, lastActiveIdx, selectedPairKey);
 
       document.querySelectorAll(".speed-btn").forEach(b => b.classList.remove("active"));
       btn.classList.add("active");

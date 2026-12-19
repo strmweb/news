@@ -144,6 +144,14 @@
       box-shadow: 0 0 12px rgba(168, 85, 247, 0.25);
     }
 
+    button.imb-active {
+      background: rgba(20, 184, 166, 0.20);
+      border-color: #2dd4bf;
+      color: #99f6e4;
+      font-weight: 600;
+      box-shadow: 0 0 12px rgba(20, 184, 166, 0.22);
+    }
+
     .sessions-bar {
       display: grid;
       grid-template-columns: repeat(4, 1fr);
@@ -309,7 +317,6 @@
       font-variant-numeric: tabular-nums;
     }
 
-    /* Отдельный блок функции экспирации (не затрагивает остальной интерфейс) */
     .expiry-module {
       margin: 0 20px 14px;
       background: var(--bg-panel);
@@ -395,7 +402,6 @@
       border: 1px solid rgba(148, 163, 184, 0.35);
     }
 
-    /* Отдельный блок отсчёта и прогноза закрытия / поведения после экспирации */
     .expiry-countdown-module {
       margin: 0 20px 14px;
       background: var(--bg-panel);
@@ -557,6 +563,7 @@
   <div class="controls">
     <select id="pairSelect" title="Выбор торговой пары или среднего значения рынка">
       <option value="MARKET_AVG" selected>🌐 Среднее значение рынка (Composite AVG)</option>
+      <option value="OTC_MARKET">🕹️ Рынок ОТС (OTC Synthetic 24/7)</option>
       <option value="EUR/USD">EUR/USD (EURUSDT)</option>
       <option value="GBP/USD">GBP/USD (GBPUSDT)</option>
       <option value="USD/JPY">USD/JPY (USDJPY / Proxy)</option>
@@ -605,6 +612,7 @@
     </select>
 
     <button type="button" id="marketMakerBtn" title="Режим маркетмейкера: ордерблоки ликвидности, эффект и страх толпы, манипуляции крупного капитала">🏦 Маркетмейкер</button>
+    <button type="button" id="imbalanceCalcBtn" title="Добавить расчёт и отрисовку зон имбаланса (FVG / ИМБ) в прогноз экспирации">⚖️ Учёт ИМБ</button>
     <button class="speed-btn active" data-speed="1">1x Live</button>
     <button class="speed-btn" data-speed="60">60x</button>
     <button class="speed-btn" data-speed="600">600x</button>
@@ -752,6 +760,19 @@
       asiaBias: 1.05,
       ldnBias: 1.15,
       nyBias: 1.20
+    },
+    "OTC_MARKET": {
+      label: "Рынок ОТС (OTC Synthetic)",
+      isOtcMarket: true,
+      binanceSymbol: "EURUSDT",
+      invert: false,
+      decimals: 5,
+      pip: 0.00012,
+      defaultBase: 1.08650,
+      tickAmp: 0.000042,
+      asiaBias: 1.10,
+      ldnBias: 1.12,
+      nyBias: 1.18
     },
     "EUR/USD": {
       label: "EUR/USD",
@@ -1220,6 +1241,134 @@
     return PAIRS_CONFIG[selectedPairKey] || PAIRS_CONFIG["MARKET_AVG"];
   }
 
+  /* ================= ИЗОЛИРОВАННЫЙ РАСЧЁТ ИМБАЛАНСА (FVG / ИМБ) ================= */
+  const imbalanceState = {
+    enabled: false,
+    lastSummary: null
+  };
+
+  function detectImbalanceZones(candlesList, currentPrice, pip) {
+    if (!Array.isArray(candlesList) || candlesList.length < 4) return [];
+    const zones = [];
+    const minGap = Math.max(pip * 0.45, 1e-6);
+
+    for (let i = 2; i < candlesList.length; i++) {
+      const c0 = candlesList[i - 2];
+      const c2 = candlesList[i];
+      if (!c0 || !c2) continue;
+
+      // Бычий FVG (разрыв между high[i-2] и low[i])
+      if (c2.low > c0.high && (c2.low - c0.high) >= minGap) {
+        const filled = currentPrice <= c0.high;
+        if (!filled) {
+          zones.push({
+            type: "BULL_FVG",
+            startIdx: i - 2,
+            endIdx: Math.min(287, i + 18),
+            low: c0.high,
+            high: c2.low,
+            mid: (c0.high + c2.low) / 2
+          });
+        }
+      }
+
+      // Медвежий FVG (разрыв между high[i] и low[i-2])
+      if (c2.high < c0.low && (c0.low - c2.high) >= minGap) {
+        const filled = currentPrice >= c0.low;
+        if (!filled) {
+          zones.push({
+            type: "BEAR_FVG",
+            startIdx: i - 2,
+            endIdx: Math.min(287, i + 18),
+            low: c2.high,
+            high: c0.low,
+            mid: (c2.high + c0.low) / 2
+          });
+        }
+      }
+    }
+
+    return zones.slice(-6);
+  }
+
+  function computeImbalanceAdjustment(candlesList, refPrice, pairCfg, expMin) {
+    if (!imbalanceState.enabled) {
+      imbalanceState.lastSummary = null;
+      return { delta: 0, text: "" };
+    }
+
+    const zones = detectImbalanceZones(candlesList, refPrice, pairCfg.pip);
+    if (zones.length === 0) {
+      imbalanceState.lastSummary = { bullCount: 0, bearCount: 0, delta: 0 };
+      return { delta: 0, text: " • ИМБ: зон нет" };
+    }
+
+    let bullScore = 0;
+    let bearScore = 0;
+    let weightedDelta = 0;
+
+    zones.forEach(z => {
+      const dist = Math.abs(z.mid - refPrice);
+      const proximityWeight = 1 / (1 + dist / Math.max(pairCfg.pip * 25, 1e-6));
+      const size = Math.max(pairCfg.pip * 0.5, z.high - z.low);
+      const pull = (z.mid - refPrice) * 0.22 * proximityWeight * (expMin >= 60 ? 1.15 : 0.75);
+      weightedDelta += pull;
+      if (z.type === "BULL_FVG") bullScore += size * proximityWeight;
+      else bearScore += size * proximityWeight;
+    });
+
+    const maxClamp = pairCfg.pip * (expMin >= 120 ? 5.5 : 2.6);
+    const delta = Math.max(-maxClamp, Math.min(maxClamp, weightedDelta));
+    const biasLabel = bullScore > bearScore ? "↑ FVG" : (bearScore > bullScore ? "↓ FVG" : "↔ FVG");
+
+    imbalanceState.lastSummary = {
+      bullCount: zones.filter(z => z.type === "BULL_FVG").length,
+      bearCount: zones.filter(z => z.type === "BEAR_FVG").length,
+      delta
+    };
+
+    return {
+      delta,
+      text: ` • ИМБ ${biasLabel} (${zones.length})`
+    };
+  }
+
+  function drawImbalanceOverlayOnChart(xForIdx, yForPrice, candlesList, currentPrice, pairCfg) {
+    if (!imbalanceState.enabled || !Array.isArray(candlesList)) return;
+    const zones = detectImbalanceZones(candlesList, currentPrice, pairCfg.pip);
+    if (zones.length === 0) return;
+
+    ctx.save();
+    zones.forEach(z => {
+      const x1 = xForIdx(z.startIdx);
+      const x2 = xForIdx(Math.min(288, z.endIdx + 12));
+      const yTop = yForPrice(z.high);
+      const yBot = yForPrice(z.low);
+      const isBull = z.type === "BULL_FVG";
+
+      ctx.fillStyle = isBull ? "rgba(45, 212, 191, 0.14)" : "rgba(251, 146, 60, 0.14)";
+      ctx.fillRect(x1, Math.min(yTop, yBot), Math.max(4, x2 - x1), Math.max(3, Math.abs(yBot - yTop)));
+
+      ctx.strokeStyle = isBull ? "rgba(45, 212, 191, 0.72)" : "rgba(251, 146, 60, 0.72)";
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 2]);
+      ctx.strokeRect(x1, Math.min(yTop, yBot), Math.max(4, x2 - x1), Math.max(3, Math.abs(yBot - yTop)));
+      ctx.setLineDash([]);
+    });
+    ctx.restore();
+  }
+
+  document.getElementById("imbalanceCalcBtn").addEventListener("click", () => {
+    imbalanceState.enabled = !imbalanceState.enabled;
+    const btn = document.getElementById("imbalanceCalcBtn");
+    btn.classList.toggle("imb-active", imbalanceState.enabled);
+    if (expiryState.minutes) {
+      expiryState.lastEvaluatedKey = "";
+      renderExpiryUI();
+    }
+  });
+  /* ================================================================================= */
+
   /* ================= ИЗОЛИРОВАННЫЙ РЕЖИМ МАРКЕТМЕЙКЕРА (OB + ЭФФЕКТ/СТРАХ ТОЛПЫ + МАНИПУЛЯЦИИ) ================= */
   const marketMakerState = {
     enabled: false,
@@ -1234,15 +1383,12 @@
     const isBullModel = scenario.ldnMode === "expansion_up" || scenario.ldnMode === "step_trend_up";
     const dir = isBullModel ? 1 : -1;
 
-    // 1. Ордерблоки ликвидности (OB) и сбор стопов толпы в зонах манипуляций (ФФ и НЙ)
     if (idx >= idxFFStart && idx < idxLdnStart) {
       const progressFF = (idx - idxFFStart) / Math.max(1, idxLdnStart - idxFFStart);
-      // Страх толпы: резкий прокол против основного тренда для выбивания ранних стопов
       const spike = Math.sin(progressFF * Math.PI) * (-dir * 9.5 * pip * lScale);
       return { delta: spike, volMult: 1.35, label: "MM: Сбор стопов у OB (ФФ)" };
     }
 
-    // 2. Эффект толпы: ускорение импульса после возврата цены в ордерблок в сессию Лондона
     if (idx >= idxLdnStart && idx < idxNyStart) {
       const progressLdn = (idx - idxLdnStart) / Math.max(1, idxNyStart - idxLdnStart);
       const herdPush = dir * Math.pow(progressLdn, 1.15) * 14.0 * pip * lScale;
@@ -1250,7 +1396,6 @@
       return { delta: herdPush + fearPullback, volMult: 1.25, label: "MM: Эффект толпы / OB" };
     }
 
-    // 3. Манипуляция крупного капитала на открытии NYSE и добор/разгрузка позиций
     if (idx >= idxNyStart) {
       const nySpan = Math.max(1, 288 - idxNyStart);
       const progressNy = (idx - idxNyStart) / nySpan;
@@ -1262,7 +1407,6 @@
       return { delta: nySweep + smartMoneyFlow + crowdJitter, volMult: 1.30, label: "MM: Манипуляция / Крупный капитал" };
     }
 
-    // 4. Накопление ликвидности и скрытый набор позиций маркетмейкером в Азии
     const asiaSpan = Math.max(1, idxFFStart - idxAsiaStart);
     const progressAsia = Math.max(0, (idx - idxAsiaStart) / asiaSpan);
     const trapWave = Math.sin(progressAsia * Math.PI * 2) * 3.5 * pip;
@@ -1276,7 +1420,6 @@
     const dir = isBullModel ? 1 : -1;
     const pip = pairCfg.pip;
 
-    // Зона ордерблока (Order Block) на старте импульса
     const obStartIdx = idxLdnStart;
     const obEndIdx = Math.min(288, idxLdnStart + 14);
     const refBase = (dayData.candles[obStartIdx]?.open ?? pairCfg.defaultBase) + modelOffset;
@@ -1301,7 +1444,6 @@
     ctx.font = "600 10px Inter, sans-serif";
     ctx.fillText("Order Block (OB / Ликвидность MM)", x1 + 4, Math.min(yTop, yBot) - 5);
 
-    // Метка зоны страха толпы и манипуляции на открытии НЙ
     if (activeCandleIdx >= idxNyseOpen - 4) {
       const nyX = xForIdx(idxNyseOpen);
       const nyRef = (dayData.candles[Math.min(287, idxNyseOpen)]?.close ?? refBase) + modelOffset;
@@ -1383,30 +1525,10 @@
     const nySessionEnd = 1440;
 
     return {
-      asia: {
-        name: "Азия",
-        startMin: asiaStart,
-        rangeEndMin: asiaRangeEnd,
-        endMin: ldnOpen
-      },
-      frankfurt: {
-        name: "Франкфурт",
-        startMin: ffPreStart,
-        openMin: ffOpen,
-        endMin: ldnOpen
-      },
-      london: {
-        name: "Лондон",
-        startMin: ldnOpen,
-        endMin: ldnClose
-      },
-      ny: {
-        name: "Нью-Йорк",
-        startMin: nySessionStart,
-        nyseOpenMin: nyseOpen,
-        nyseCloseMin: nyseClose,
-        endMin: nySessionEnd
-      }
+      asia: { name: "Азия", startMin: asiaStart, rangeEndMin: asiaRangeEnd, endMin: ldnOpen },
+      frankfurt: { name: "Франкфурт", startMin: ffPreStart, openMin: ffOpen, endMin: ldnOpen },
+      london: { name: "Лондон", startMin: ldnOpen, endMin: ldnClose },
+      ny: { name: "Нью-Йорк", startMin: nySessionStart, nyseOpenMin: nyseOpen, nyseCloseMin: nyseClose, endMin: nySessionEnd }
     };
   }
 
@@ -1581,33 +1703,18 @@
     }
 
     if (dirBias < 0) {
-      return {
-        scenario: SCENARIOS[1],
-        summary: `[${pairCfg.label}] Live (ШОРТ): ${SCENARIOS[1].name}`
-      };
+      return { scenario: SCENARIOS[1], summary: `[${pairCfg.label}] Live (ШОРТ): ${SCENARIOS[1].name}` };
     }
-
     if (!sweptLowInFF && !sweptHighInFF && asiaNetMove > asiaRange * 0.45 && ldnMove >= 0) {
-      return {
-        scenario: SCENARIOS[2],
-        summary: `[${pairCfg.label}] Live (ЛОНГ): ${SCENARIOS[2].name}`
-      };
+      return { scenario: SCENARIOS[2], summary: `[${pairCfg.label}] Live (ЛОНГ): ${SCENARIOS[2].name}` };
     }
-
     if (nyOpenPrice !== null && currentIdx > nyStartIdx + 12) {
       const nyRange = nyHigh - nyLow;
       if (nyRange < asiaRange * 0.65 && Math.abs(ldnMove) > asiaRange * 0.35) {
-        return {
-          scenario: SCENARIOS[3],
-          summary: `[${pairCfg.label}] Live (ЛОНГ): ${SCENARIOS[3].name}`
-        };
+        return { scenario: SCENARIOS[3], summary: `[${pairCfg.label}] Live (ЛОНГ): ${SCENARIOS[3].name}` };
       }
     }
-
-    return {
-      scenario: SCENARIOS[0],
-      summary: `[${pairCfg.label}] Live (ЛОНГ): ${SCENARIOS[0].name}`
-    };
+    return { scenario: SCENARIOS[0], summary: `[${pairCfg.label}] Live (ЛОНГ): ${SCENARIOS[0].name}` };
   }
 
   let fetchSeqId = 0;
@@ -1615,6 +1722,23 @@
   async function syncRealMarketData(force = false) {
     const pairKeySnapshot = selectedPairKey;
     const pairCfg = getPairCfg();
+
+    // Изолированный расчёт рынка ОТС без внешних биржевых запросов
+    if (pairCfg.isOtcMarket) {
+      const kyivNow = getKyivTimeObject(Date.now());
+      liveMarketState.lastFetchTime = Date.now();
+      liveMarketState.lastPairFetched = pairKeySnapshot;
+      liveMarketState.candlesByIndex = new Map();
+      liveMarketState.dayKey = kyivNow.dayKey;
+      liveMarketState.isConnected = false;
+      const fallbackIdx = hashString(`${kyivNow.dayKey}_OTC_MARKET`) % SCENARIOS.length;
+      liveMarketState.detectedScenarioId = SCENARIOS[fallbackIdx].id;
+      liveMarketState.detectionSummary = `[${pairCfg.label}] Непрерывный ОТС-расчёт: ${SCENARIOS[fallbackIdx].name}`;
+      document.getElementById("subHeaderStatus").textContent =
+        `Рынок ОТС (24/7 синтетика) • Точный расчет DST бирж • M5 (288 свечей)`;
+      return;
+    }
+
     const now = Date.now();
     const pairChanged = liveMarketState.lastPairFetched !== pairKeySnapshot;
     if (!force && !pairChanged && now - liveMarketState.lastFetchTime < 25000) return;
@@ -1734,7 +1858,7 @@
 
   /* ================= ИЗОЛИРОВАННЫЙ МОДУЛЬ ЭКСПИРАЦИИ (1м / 5м / 10м / 15м / 30м / 1ч / 2ч / 4ч / 6ч) ================= */
   const expiryState = {
-    minutes: null,         // 1 | 5 | 10 | 15 | 30 | 60 | 120 | 240 | 360 | null
+    minutes: null,
     entryPrice: null,
     entryTimeStr: null,
     entrySeconds: null,
@@ -1805,6 +1929,9 @@
       netDelta += mmSign * pairCfg.pip * (expMin >= 120 ? 4.5 : 1.8);
     }
 
+    const imbAdj = computeImbalanceAdjustment(renderedCandles, expiryState.entryPrice, pairCfg, expMin);
+    netDelta += imbAdj.delta;
+
     if (renderedCandles.length >= 3) {
       const tail = renderedCandles.slice(-3);
       const slopeDecay = expMin <= 15 ? 0.30 : (expMin <= 60 ? 0.16 : 0.08);
@@ -1867,6 +1994,7 @@
       entryPrice: expiryState.entryPrice,
       projectedPrice,
       diff,
+      imbText: imbAdj.text,
       entryTimeStr: expiryState.entryTimeStr,
       endTimeStr: `${endHh}:${endMm}:${endSs}`,
       startIdx,
@@ -1934,6 +2062,7 @@
 
     const durLabel = formatExpiryDurationLabel(proj.minutes);
     const mmTag = marketMakerState.enabled ? " • Режим MM" : "";
+    const imbTag = proj.imbText || "";
 
     if (remSec <= 0) {
       if (expiryState.settledExitPrice === null) {
@@ -1947,7 +2076,7 @@
         ? "ЗАКРЫТИЕ В ЛОНГ ↑"
         : (actualDiff < -pairCfg.pip * 0.4 ? "ЗАКРЫТИЕ В ШОРТ ↓" : "ЗАКРЫТИЕ ВО ФЛЭТ");
 
-      noteEl.textContent = `Время ${durLabel} завершено — актуальна фаза: ${proj.afterLabel}${mmTag}`;
+      noteEl.textContent = `Время ${durLabel} завершено — актуальна фаза: ${proj.afterLabel}${mmTag}${imbTag}`;
       settlementEl.style.display = "block";
       settlementEl.innerHTML =
         `<b>Итог экспирации (${durLabel}):</b> ` +
@@ -1955,7 +2084,7 @@
         `Выход после завершения: <strong style="color:${actualDiff >= 0 ? "#4ade80" : "#fca5a5"};">${exitP.toFixed(pairCfg.decimals)}</strong> (${expiryState.settledExitTimeStr}) • ` +
         `Факт: <b>${actualOutcome}</b> (${actualSign}${actualDiff.toFixed(pairCfg.decimals)}) • Далее: <b>${proj.afterLabel}</b>`;
     } else {
-      noteEl.textContent = `Окно ${proj.entryTimeStr} → ${proj.endTimeStr} (${lastActiveScenario.shortTag}${mmTag})`;
+      noteEl.textContent = `Окно ${proj.entryTimeStr} → ${proj.endTimeStr} (${lastActiveScenario.shortTag}${mmTag}${imbTag})`;
       settlementEl.style.display = "none";
       settlementEl.textContent = "";
     }
@@ -1993,7 +2122,7 @@
     );
 
     const signStr = proj.diff >= 0 ? "+" : "";
-    detailsEl.textContent = `Вход: ${proj.entryPrice.toFixed(pairCfg.decimals)} → Цель: ${proj.projectedPrice.toFixed(pairCfg.decimals)} (${signStr}${proj.diff.toFixed(pairCfg.decimals)})`;
+    detailsEl.textContent = `Вход: ${proj.entryPrice.toFixed(pairCfg.decimals)} → Цель: ${proj.projectedPrice.toFixed(pairCfg.decimals)} (${signStr}${proj.diff.toFixed(pairCfg.decimals)})${proj.imbText || ""}`;
     renderExpiryCountdownUI(Date.now() + simOffsetMs);
   }
 
@@ -2386,18 +2515,19 @@
     const phaseLabel = document.getElementById("activePhaseLabel");
     const phaseText = document.getElementById("activePhaseText");
     const mmSuffix = marketMakerState.enabled ? " [MM: OB + Толпа/Страх + Манипуляции]" : "";
+    const imbSuffix = imbalanceState.enabled ? " [ИМБ активен]" : "";
 
     if (speedMultiplier > 1 && liveHandoffAnchor && liveHandoffAnchor.pairKey === selectedPairKey) {
       phaseLabel.textContent = `Ускорение ${speedMultiplier}x от Live:`;
-      phaseText.textContent = `[${selectedPairKey}] ${liveHandoffAnchor.scenarioName}${mmSuffix}`;
+      phaseText.textContent = `[${selectedPairKey}] ${liveHandoffAnchor.scenarioName}${mmSuffix}${imbSuffix}`;
       phaseText.style.color = marketMakerState.enabled ? "#e9d5ff" : "#fbbf24";
     } else if (selectedScenarioId === "live_market") {
       phaseLabel.textContent = "Отработка сейчас:";
-      phaseText.textContent = `${liveMarketState.detectionSummary}${mmSuffix}`;
+      phaseText.textContent = `${liveMarketState.detectionSummary}${mmSuffix}${imbSuffix}`;
       phaseText.style.color = marketMakerState.enabled ? "#e9d5ff" : "#4ade80";
     } else {
       phaseLabel.textContent = "Выбранный шаблон:";
-      phaseText.textContent = `[${selectedPairKey}] ${scenario.name}${mmSuffix}`;
+      phaseText.textContent = `[${selectedPairKey}] ${scenario.name}${mmSuffix}${imbSuffix}`;
       phaseText.style.color = marketMakerState.enabled ? "#e9d5ff" : "var(--accent)";
     }
 
@@ -2475,7 +2605,7 @@
       const basePrice = pairCfg.defaultBase + (daySeed - 100) * pairCfg.pip * 1.5;
       const dayData = generateDayCandles(kyiv.dayKey, scenario, activeSessions, pairCfg, basePrice);
 
-      const useLiveHybrid = speedMultiplier === 1 &&
+      const useLiveHybrid = !pairCfg.isOtcMarket && speedMultiplier === 1 &&
         selectedScenarioId === "live_market" &&
         liveMarketState.isConnected &&
         liveMarketState.candlesByIndex.size > 0 &&
@@ -2505,7 +2635,7 @@
         const anchorIdx = Math.min(287, Math.max(0, liveHandoffAnchor.candleIdx));
         const anchorModelPrice = dayData.candles[anchorIdx] ? dayData.candles[anchorIdx].close : basePrice;
         modelOffset = liveHandoffAnchor.price - anchorModelPrice;
-      } else if (speedMultiplier === 1 && selectedScenarioId !== "live_market" && liveMarketState.isConnected && liveMarketState.candlesByIndex.size > 0) {
+      } else if (!pairCfg.isOtcMarket && speedMultiplier === 1 && selectedScenarioId !== "live_market" && liveMarketState.isConnected && liveMarketState.candlesByIndex.size > 0) {
         const allVals = Array.from(liveMarketState.candlesByIndex.values());
         const latestReal = liveMarketState.candlesByIndex.get(activeCandleIdx) || allVals[allVals.length - 1];
         if (latestReal && dayData.candles[activeCandleIdx]) {
@@ -2778,6 +2908,7 @@
         ctx.fillText("Манипуляция НЙ", x1, y2 + 13);
       }
 
+      drawImbalanceOverlayOnChart(xForIdx, yForPrice, renderedCandles, liveCandle.close, pairCfg);
       drawMarketMakerOverlay(ctx, dayData, xForIdx, yForPrice, modelOffset, pairCfg, activeCandleIdx);
 
       const candleSlotW = plotW / 288;

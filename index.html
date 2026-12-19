@@ -241,7 +241,16 @@
       border: 1px solid var(--border);
       border-radius: 10px;
       overflow: hidden;
-      min-height: 480px;
+      min-height: 660px;
+    }
+
+    .chart-wrapper.is-expanded {
+      position: fixed;
+      inset: 10px;
+      margin: 0;
+      z-index: 999;
+      min-height: calc(100vh - 20px);
+      box-shadow: 0 20px 60px rgba(0, 0, 0, 0.75);
     }
 
     .chart-toolbar {
@@ -254,6 +263,26 @@
       background: rgba(24, 31, 46, 0.6);
       font-size: 12px;
       gap: 10px;
+    }
+
+    .tf-group {
+      display: inline-flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .tf-btn {
+      padding: 4px 8px;
+      font-size: 11px;
+      border-radius: 5px;
+    }
+
+    .tf-btn.active {
+      background: rgba(56, 189, 248, 0.22);
+      border-color: var(--accent);
+      color: var(--accent);
+      font-weight: 700;
     }
 
     .legend {
@@ -292,7 +321,12 @@
       position: relative;
       flex: 1;
       width: 100%;
-      min-height: 440px;
+      min-height: 600px;
+      cursor: grab;
+    }
+
+    #canvasContainer.is-dragging {
+      cursor: grabbing;
     }
 
     canvas {
@@ -545,7 +579,7 @@
     <div class="live-dot" id="liveIndicator"></div>
     <div>
       <h1>Синтетический цикл сессий (SMC / ICT Model)</h1>
-      <span id="subHeaderStatus">Точный расчет DST открытия/закрытия бирж • Таймфрейм M5 (288 свечей/сутки)</span>
+      <span id="subHeaderStatus">Точный расчет DST открытия/закрытия бирж • Таймфрейм 1D (288 свечей/сутки)</span>
     </div>
   </div>
 
@@ -659,7 +693,7 @@
   </div>
 </section>
 
-<div class="chart-wrapper">
+<div class="chart-wrapper" id="chartWrapper">
   <div class="chart-toolbar">
     <div class="legend">
       <div class="legend-item">
@@ -678,6 +712,18 @@
         <div class="legend-swatch" style="background: var(--ny-bg); border: 1px solid var(--ny-border);"></div>
         <span>Нью-Йорк (Импульс / Консолидация)</span>
       </div>
+    </div>
+
+    <div class="tf-group" id="timeframeGroup" title="Таймфрейм отображения графика">
+      <button type="button" class="tf-btn" data-tf="1m">1м</button>
+      <button type="button" class="tf-btn" data-tf="2m">2м</button>
+      <button type="button" class="tf-btn" data-tf="5m">5м</button>
+      <button type="button" class="tf-btn" data-tf="10m">10м</button>
+      <button type="button" class="tf-btn" data-tf="30m">30м</button>
+      <button type="button" class="tf-btn" data-tf="1h">1ч</button>
+      <button type="button" class="tf-btn active" data-tf="1D">Суточный</button>
+      <button type="button" class="tf-btn" id="resetZoomBtn" title="Сбросить масштаб и сдвиг графика">1:1</button>
+      <button type="button" class="tf-btn" id="expandChartBtn" title="Увеличить график на весь экран">⛶ Увеличить</button>
     </div>
 
     <div class="price-ticker">
@@ -1228,6 +1274,108 @@
     return PAIRS_CONFIG[selectedPairKey] || PAIRS_CONFIG["MARKET_AVG"];
   }
 
+  /* ================= НАСТРОЙКИ ПРОСМОТРА ГРАФИКА (ТАЙМФРЕЙМЫ, ЗУМ, ПАН, ЭКРАН) ================= */
+  const chartViewState = {
+    timeframe: "1D", // 1m | 2m | 5m | 10m | 30m | 1h | 1D (по умолчанию суточный)
+    zoom: 1,
+    panSlots: 0,
+    isDragging: false,
+    dragStartX: 0,
+    dragStartPan: 0,
+    expanded: false
+  };
+
+  function getTimeframeConfig(tf) {
+    switch (tf) {
+      case "1m":  return { label: "1м",  slots: 90,  bucketSize: 0.2,  slotToM5: 0.2 };
+      case "2m":  return { label: "2м",  slots: 90,  bucketSize: 0.4,  slotToM5: 0.4 };
+      case "5m":  return { label: "5м",  slots: 96,  bucketSize: 1,    slotToM5: 1 };
+      case "10m": return { label: "10м", slots: 96,  bucketSize: 2,    slotToM5: 2 };
+      case "30m": return { label: "30м", slots: 96,  bucketSize: 6,    slotToM5: 6 };
+      case "1h":  return { label: "1ч",  slots: 72,  bucketSize: 12,   slotToM5: 12 };
+      default:    return { label: "1D",  slots: 288, bucketSize: 1,    slotToM5: 1 };
+    }
+  }
+
+  function buildDisplayCandlesForTimeframe(sourceCandles, tfKey, livePrice, pairCfg, nowMs) {
+    if (!Array.isArray(sourceCandles) || sourceCandles.length === 0) return [];
+    if (tfKey === "1D") {
+      return sourceCandles.map((c, i) => ({ ...c, slotIndex: i }));
+    }
+
+    const cfg = getTimeframeConfig(tfKey);
+    const out = [];
+    const totalM5 = sourceCandles.length;
+
+    if (cfg.bucketSize < 1) {
+      // Суб-M5 (1м / 2м): разворачиваем последние свечи на 5/2.5 шага с плавным микро-сдвигом
+      const subSteps = tfKey === "1m" ? 5 : 2;
+      const tailCount = Math.min(totalM5, Math.ceil(cfg.slots / subSteps) + 2);
+      const startM5 = Math.max(0, totalM5 - tailCount);
+      let slot = 0;
+      for (let i = startM5; i < totalM5 && slot < cfg.slots; i++) {
+        const c = sourceCandles[i];
+        const span = c.close - c.open;
+        for (let s = 0; s < subSteps && slot < cfg.slots; s++) {
+          const isLast = (i === totalM5 - 1 && s === subSteps - 1);
+          const t0 = s / subSteps;
+          const t1 = (s + 1) / subSteps;
+          const o = c.open + span * t0;
+          const cl = isLast ? livePrice : (c.open + span * t1);
+          const wave = Math.sin(nowMs * 0.005 + i * 1.3 + s) * pairCfg.tickAmp * 1.6;
+          const hi = Math.max(o, cl) + Math.abs(wave);
+          const lo = Math.min(o, cl) - Math.abs(wave);
+          const [hh, mm] = (c.timeStr || "00:00").split(":").map(Number);
+          const sec = (hh * 60 + mm) * 60 + s * (tfKey === "1m" ? 60 : 120);
+          const rHh = String(Math.floor(sec / 3600) % 24).padStart(2, "0");
+          const rMm = String(Math.floor((sec % 3600) / 60)).padStart(2, "0");
+          const rSs = String(sec % 60).padStart(2, "0");
+          out.push({
+            index: c.index,
+            slotIndex: slot,
+            m5Start: i,
+            m5End: i + 1,
+            timeStr: `${rHh}:${rMm}:${rSs}`,
+            open: o,
+            high: hi,
+            low: lo,
+            close: cl,
+            isLive: isLast
+          });
+          slot++;
+        }
+      }
+      return out;
+    }
+
+    const bSize = cfg.bucketSize;
+    const buckets = [];
+    for (let i = 0; i < totalM5; i += bSize) {
+      const slice = sourceCandles.slice(i, Math.min(totalM5, i + bSize));
+      if (!slice.length) continue;
+      let hi = -Infinity, lo = Infinity;
+      slice.forEach(x => {
+        if (x.high > hi) hi = x.high;
+        if (x.low < lo) lo = x.low;
+      });
+      const last = slice[slice.length - 1];
+      buckets.push({
+        index: slice[0].index,
+        m5Start: i,
+        m5End: i + slice.length,
+        timeStr: slice[0].timeStr,
+        open: slice[0].open,
+        high: hi,
+        low: lo,
+        close: i + bSize >= totalM5 ? livePrice : last.close,
+        isLive: i + bSize >= totalM5
+      });
+    }
+
+    const visibleBuckets = buckets.slice(-cfg.slots);
+    return visibleBuckets.map((b, idx) => ({ ...b, slotIndex: idx }));
+  }
+
   /* ================= ИЗОЛИРОВАННЫЙ РАСЧЁТ ИМБАЛАНСА (FVG / ИМБ — КАК ОРДЕРБЛОК В МОДЕЛИ) ================= */
   const imbalanceState = {
     enabled: true,
@@ -1242,20 +1390,17 @@
     const isBullModel = scenario.ldnMode === "expansion_up" || scenario.ldnMode === "step_trend_up";
     const dir = isBullModel ? 1 : -1;
 
-    // 1. Имбаланс на выходе из Азии/ФФ (магнит возврата к FVG)
     if (idx >= idxFFStart && idx < idxLdnStart) {
       const p = (idx - idxFFStart) / Math.max(1, idxLdnStart - idxFFStart);
       return { delta: Math.sin(p * Math.PI) * (-dir * 3.8 * pip * lScale), volMult: 1.08 };
     }
 
-    // 2. Ускорение и расширение FVG в импульсе Лондона
     if (idx >= idxLdnStart && idx < idxNyStart) {
       const p = (idx - idxLdnStart) / Math.max(1, idxNyStart - idxLdnStart);
       const expansion = dir * Math.sin(p * Math.PI * 0.9) * 5.2 * pip * lScale;
       return { delta: expansion, volMult: 1.12 };
     }
 
-    // 3. Ретест/дозаполнение имбаланса в Нью-Йорке
     if (idx >= idxNyStart) {
       const nySpan = Math.max(1, 288 - idxNyStart);
       const p = (idx - idxNyStart) / nySpan;
@@ -1263,7 +1408,6 @@
       return { delta: retest + dir * Math.sin(p * Math.PI * 0.7) * 3.6 * pip * nScale, volMult: 1.06 };
     }
 
-    // 4. Лёгкий дисбаланс в Азии
     const asiaSpan = Math.max(1, idxFFStart - idxAsiaStart);
     const pa = Math.max(0, (idx - idxAsiaStart) / asiaSpan);
     return { delta: Math.sin(pa * Math.PI * 2) * 1.4 * pip, volMult: 1.02 };
@@ -1384,9 +1528,8 @@
       renderExpiryUI();
     }
   });
-  /* ================================================================================================= */
 
-  /* ================= ИЗОЛИРОВАННЫЙ РЕЖИМ МАРКЕТМЕЙКЕРА (OB + ЭФФЕКТ/СТРАХ ТОЛПЫ + МАНИПУЛЯЦИИ) ================= */
+  /* ================= ИЗОЛИРОВАННЫЙ РЕЖИМ МАРКЕТМЕЙКЕРА ================= */
   const marketMakerState = {
     enabled: false,
     lastOverlayMeta: null
@@ -1396,7 +1539,7 @@
     if (!marketMakerState.enabled) {
       return { delta: 0, volMult: 1, label: null };
     }
-    const { idxAsiaStart, idxFFStart, idxLdnStart, idxLdnClose, idxNyStart, idxNyseOpen } = indices;
+    const { idxAsiaStart, idxFFStart, idxLdnStart, idxNyStart, idxNyseOpen } = indices;
     const isBullModel = scenario.ldnMode === "expansion_up" || scenario.ldnMode === "step_trend_up";
     const dir = isBullModel ? 1 : -1;
 
@@ -1432,7 +1575,7 @@
 
   function drawMarketMakerOverlay(ctx, dayData, xForIdx, yForPrice, modelOffset, pairCfg, activeCandleIdx) {
     if (!marketMakerState.enabled || !dayData) return;
-    const { idxAsiaStart, idxFFStart, idxLdnStart, idxLdnClose, idxNyStart, idxNyseOpen } = dayData.indices;
+    const { idxLdnStart, idxNyseOpen } = dayData.indices;
     const isBullModel = dayData.scenario.ldnMode === "expansion_up" || dayData.scenario.ldnMode === "step_trend_up";
     const dir = isBullModel ? 1 : -1;
     const pip = pairCfg.pip;
@@ -1482,7 +1625,6 @@
       renderExpiryUI();
     }
   });
-  /* =========================================================================================================== */
 
   function getTimeZoneOffsetMinutes(date, timeZone) {
     const dtf = new Intl.DateTimeFormat("en-US", {
@@ -1740,7 +1882,6 @@
     const pairKeySnapshot = selectedPairKey;
     const pairCfg = getPairCfg();
 
-    // В режиме ОТС пары переключаются свободно без обращения к внешнему потоку
     if (selectedScenarioId === "otc_market") {
       const kyivNow = getKyivTimeObject(Date.now());
       liveMarketState.lastFetchTime = Date.now();
@@ -1752,7 +1893,7 @@
       liveMarketState.detectedScenarioId = SCENARIOS[otcIdx].id;
       liveMarketState.detectionSummary = `[${pairCfg.label}] ОТС (24/7): ${SCENARIOS[otcIdx].shortTag}`;
       document.getElementById("subHeaderStatus").textContent =
-        `Режим ОТС (${pairCfg.label}) • 24/7 синтетика с учётом ИМБ/OB • M5 (288 свечей)`;
+        `Режим ОТС (${pairCfg.label}) • 24/7 синтетика с учётом ИМБ/OB • ТФ ${getTimeframeConfig(chartViewState.timeframe).label}`;
       return;
     }
 
@@ -1849,7 +1990,7 @@
 
       const subEl = document.getElementById("subHeaderStatus");
       if (liveMarketState.isConnected) {
-        subEl.textContent = `Онлайн-поток ${pairCfg.label} подключен • Точный расчет DST бирж • M5 (288 свечей)`;
+        subEl.textContent = `Онлайн-поток ${pairCfg.label} подключен • Точный расчет DST бирж • ТФ ${getTimeframeConfig(chartViewState.timeframe).label}`;
       }
     } catch (e) {
       if (reqId !== fetchSeqId || selectedPairKey !== pairKeySnapshot) return;
@@ -2221,7 +2362,6 @@
     expiryState.settledExitTimeStr = null;
     renderExpiryUI();
   });
-  /* ================================================================= */
 
   function getKyivTimeObject(virtualNowMs) {
     const d = new Date(virtualNowMs);
@@ -2507,6 +2647,7 @@
 
   let hoverMouse = null;
   let renderedCandles = [];
+  let displayCandles = [];
   let chartGeometry = null;
 
   function resizeCanvas() {
@@ -2784,64 +2925,96 @@
       const plotW = width - padLeft - padRight;
       const plotH = height - padTop - padBottom;
 
+      const tfKey = chartViewState.timeframe;
+      const tfCfg = getTimeframeConfig(tfKey);
+      displayCandles = buildDisplayCandlesForTimeframe(renderedCandles, tfKey, liveCandle.close, pairCfg, nowMs);
+
+      const totalSlotsBase = tfKey === "1D" ? 288 : Math.max(24, displayCandles.length);
+      const visibleSlots = Math.max(18, Math.min(totalSlotsBase, Math.round(totalSlotsBase / chartViewState.zoom)));
+      const maxPan = Math.max(0, totalSlotsBase - visibleSlots);
+      chartViewState.panSlots = Math.max(-maxPan, Math.min(0, chartViewState.panSlots));
+
+      const viewEndSlot = totalSlotsBase + chartViewState.panSlots;
+      const viewStartSlot = viewEndSlot - visibleSlots;
+      const m5Scale = tfKey === "1D" ? 1 : tfCfg.slotToM5;
+
       let minP = Infinity, maxP = -Infinity;
-      renderedCandles.forEach(c => {
-        if (c.low < minP) minP = c.low;
-        if (c.high > maxP) maxP = c.high;
+      displayCandles.forEach(c => {
+        if (c.slotIndex >= viewStartSlot - 1 && c.slotIndex <= viewEndSlot + 1) {
+          if (c.low < minP) minP = c.low;
+          if (c.high > maxP) maxP = c.high;
+        }
       });
-      dayData.candles.forEach(c => {
-        const lo = c.low + modelOffset;
-        const hi = c.high + modelOffset;
-        if (lo < minP) minP = lo;
-        if (hi > maxP) maxP = hi;
-      });
+      if (tfKey === "1D") {
+        dayData.candles.forEach(c => {
+          const lo = c.low + modelOffset;
+          const hi = c.high + modelOffset;
+          if (lo < minP) minP = lo;
+          if (hi > maxP) maxP = hi;
+        });
+      }
 
       const marginP = (maxP - minP) * 0.12 || pairCfg.pip * 10;
       minP -= marginP;
       maxP += marginP;
 
-      const xForIdx = idx => padLeft + (idx / 288) * plotW;
+      const xForSlot = slot => padLeft + ((slot - viewStartSlot) / visibleSlots) * plotW;
+      const xForIdx = idx => {
+        if (tfKey === "1D") return xForSlot(idx);
+        const lastM5 = renderedCandles.length;
+        const deltaM5 = idx - lastM5;
+        const approxSlot = displayCandles.length + deltaM5 / Math.max(0.2, m5Scale);
+        return xForSlot(approxSlot);
+      };
       const yForPrice = p => padTop + ((maxP - p) / (maxP - minP)) * plotH;
 
-      chartGeometry = { padLeft, padRight, padTop, padBottom, plotW, plotH, minP, maxP, xForIdx, yForPrice };
+      chartGeometry = {
+        padLeft, padRight, padTop, padBottom, plotW, plotH, minP, maxP,
+        xForIdx, xForSlot, yForPrice, viewStartSlot, viewEndSlot, visibleSlots, totalSlotsBase, tfKey
+      };
 
       const { idxAsiaStart, idxFFStart, idxLdnStart, idxLdnClose, idxNyStart, idxNyseOpen } = dayData.indices;
 
-      const drawSessionBg = (startIdx, endIdx, fill, border, label) => {
-        const x1 = xForIdx(startIdx);
-        const x2 = xForIdx(endIdx);
-        ctx.fillStyle = fill;
-        ctx.fillRect(x1, padTop, x2 - x1, plotH);
+      if (tfKey === "1D") {
+        const drawSessionBg = (startIdx, endIdx, fill, border, label) => {
+          const x1 = Math.max(padLeft, xForIdx(startIdx));
+          const x2 = Math.min(padLeft + plotW, xForIdx(endIdx));
+          if (x2 <= x1) return;
+          ctx.fillStyle = fill;
+          ctx.fillRect(x1, padTop, x2 - x1, plotH);
 
-        ctx.strokeStyle = border;
-        ctx.setLineDash([4, 4]);
-        ctx.beginPath();
-        ctx.moveTo(x1, padTop);
-        ctx.lineTo(x1, padTop + plotH);
-        ctx.stroke();
-        ctx.setLineDash([]);
+          ctx.strokeStyle = border;
+          ctx.setLineDash([4, 4]);
+          ctx.beginPath();
+          ctx.moveTo(x1, padTop);
+          ctx.lineTo(x1, padTop + plotH);
+          ctx.stroke();
+          ctx.setLineDash([]);
 
-        ctx.fillStyle = border;
-        ctx.font = "600 11px Inter, sans-serif";
-        ctx.fillText(label, x1 + 6, padTop + 15);
-      };
+          ctx.fillStyle = border;
+          ctx.font = "600 11px Inter, sans-serif";
+          ctx.fillText(label, x1 + 6, padTop + 15);
+        };
 
-      drawSessionBg(idxAsiaStart, idxLdnStart, "rgba(59, 130, 246, 0.05)", "rgba(59, 130, 246, 0.55)", `АЗИЯ (${formatMinsToHHMM(activeSessions.asia.startMin)})`);
-      drawSessionBg(idxFFStart, idxLdnStart,   "rgba(245, 158, 11, 0.09)", "rgba(245, 158, 11, 0.75)", `ФФ (${formatMinsToHHMM(activeSessions.frankfurt.startMin)})`);
-      drawSessionBg(idxLdnStart, idxLdnClose,  "rgba(16, 185, 129, 0.05)", "rgba(16, 185, 129, 0.55)", `ЛОНДОН (${formatMinsToHHMM(activeSessions.london.startMin)})`);
-      drawSessionBg(idxNyStart, 288,           "rgba(239, 68, 68, 0.05)",  "rgba(239, 68, 68, 0.55)",  `НЬЮ-ЙОРК (${formatMinsToHHMM(activeSessions.ny.startMin)})`);
+        drawSessionBg(idxAsiaStart, idxLdnStart, "rgba(59, 130, 246, 0.05)", "rgba(59, 130, 246, 0.55)", `АЗИЯ (${formatMinsToHHMM(activeSessions.asia.startMin)})`);
+        drawSessionBg(idxFFStart, idxLdnStart,   "rgba(245, 158, 11, 0.09)", "rgba(245, 158, 11, 0.75)", `ФФ (${formatMinsToHHMM(activeSessions.frankfurt.startMin)})`);
+        drawSessionBg(idxLdnStart, idxLdnClose,  "rgba(16, 185, 129, 0.05)", "rgba(16, 185, 129, 0.55)", `ЛОНДОН (${formatMinsToHHMM(activeSessions.london.startMin)})`);
+        drawSessionBg(idxNyStart, 288,           "rgba(239, 68, 68, 0.05)",  "rgba(239, 68, 68, 0.55)",  `НЬЮ-ЙОРК (${formatMinsToHHMM(activeSessions.ny.startMin)})`);
 
-      const xNyse = xForIdx(idxNyseOpen);
-      ctx.strokeStyle = "rgba(251, 191, 36, 0.45)";
-      ctx.setLineDash([2, 3]);
-      ctx.beginPath();
-      ctx.moveTo(xNyse, padTop + 20);
-      ctx.lineTo(xNyse, padTop + plotH);
-      ctx.stroke();
-      ctx.setLineDash([]);
-      ctx.fillStyle = "rgba(251, 191, 36, 0.85)";
-      ctx.font = "600 10px Inter, sans-serif";
-      ctx.fillText(`NYSE (${formatMinsToHHMM(activeSessions.ny.nyseOpenMin)})`, xNyse + 4, padTop + 28);
+        const xNyse = xForIdx(idxNyseOpen);
+        if (xNyse >= padLeft && xNyse <= padLeft + plotW) {
+          ctx.strokeStyle = "rgba(251, 191, 36, 0.45)";
+          ctx.setLineDash([2, 3]);
+          ctx.beginPath();
+          ctx.moveTo(xNyse, padTop + 20);
+          ctx.lineTo(xNyse, padTop + plotH);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.fillStyle = "rgba(251, 191, 36, 0.85)";
+          ctx.font = "600 10px Inter, sans-serif";
+          ctx.fillText(`NYSE (${formatMinsToHHMM(activeSessions.ny.nyseOpenMin)})`, xNyse + 4, padTop + 28);
+        }
+      }
 
       ctx.strokeStyle = "rgba(148, 163, 184, 0.09)";
       ctx.fillStyle = "#8b98b0";
@@ -2857,95 +3030,117 @@
         ctx.fillText(p.toFixed(pairCfg.decimals), padLeft + plotW + 8, y + 4);
       }
 
-      for (let h = 0; h <= 24; h += 2) {
-        const idx = (h * 60) / 5;
-        const x = xForIdx(idx);
-        ctx.strokeStyle = "rgba(148, 163, 184, 0.07)";
-        ctx.beginPath();
-        ctx.moveTo(x, padTop);
-        ctx.lineTo(x, padTop + plotH);
-        ctx.stroke();
+      if (tfKey === "1D") {
+        for (let h = 0; h <= 24; h += 2) {
+          const idx = (h * 60) / 5;
+          const x = xForIdx(idx);
+          if (x < padLeft || x > padLeft + plotW) continue;
+          ctx.strokeStyle = "rgba(148, 163, 184, 0.07)";
+          ctx.beginPath();
+          ctx.moveTo(x, padTop);
+          ctx.lineTo(x, padTop + plotH);
+          ctx.stroke();
 
-        ctx.fillStyle = "#8b98b0";
-        ctx.font = "11px monospace";
-        const label = `${String(h).padStart(2, "0")}:00`;
-        ctx.fillText(label, x - 14, padTop + plotH + 18);
+          ctx.fillStyle = "#8b98b0";
+          ctx.font = "11px monospace";
+          const label = `${String(h).padStart(2, "0")}:00`;
+          ctx.fillText(label, x - 14, padTop + plotH + 18);
+        }
+      } else {
+        const tickEvery = Math.max(1, Math.floor(visibleSlots / 8));
+        for (let s = Math.ceil(viewStartSlot); s < displayCandles.length; s += tickEvery) {
+          const c = displayCandles[s];
+          if (!c) continue;
+          const x = xForSlot(c.slotIndex + 0.5);
+          if (x < padLeft || x > padLeft + plotW) continue;
+          ctx.strokeStyle = "rgba(148, 163, 184, 0.07)";
+          ctx.beginPath();
+          ctx.moveTo(x, padTop);
+          ctx.lineTo(x, padTop + plotH);
+          ctx.stroke();
+          ctx.fillStyle = "#8b98b0";
+          ctx.font = "11px monospace";
+          ctx.fillText(c.timeStr, x - 18, padTop + plotH + 18);
+        }
       }
 
-      if (activeCandleIdx >= idxAsiaStart + 4) {
-        const box = dayData.asiaBox;
-        let aHigh = -Infinity, aLow = Infinity;
-        for (let i = box.startIdx; i <= Math.min(box.endIdx, activeCandleIdx); i++) {
-          if (renderedCandles[i]) {
-            if (renderedCandles[i].high > aHigh) aHigh = renderedCandles[i].high;
-            if (renderedCandles[i].low < aLow) aLow = renderedCandles[i].low;
+      if (tfKey === "1D") {
+        if (activeCandleIdx >= idxAsiaStart + 4) {
+          const box = dayData.asiaBox;
+          let aHigh = -Infinity, aLow = Infinity;
+          for (let i = box.startIdx; i <= Math.min(box.endIdx, activeCandleIdx); i++) {
+            if (renderedCandles[i]) {
+              if (renderedCandles[i].high > aHigh) aHigh = renderedCandles[i].high;
+              if (renderedCandles[i].low < aLow) aLow = renderedCandles[i].low;
+            }
+          }
+          if (aHigh > -Infinity) {
+            const x1 = xForIdx(box.startIdx);
+            const x2 = xForIdx(Math.min(box.endIdx, activeCandleIdx));
+            const y1 = yForPrice(aHigh);
+            const y2 = yForPrice(aLow);
+            ctx.fillStyle = "rgba(56, 189, 248, 0.14)";
+            ctx.fillRect(x1, y1, x2 - x1, y2 - y1);
+            ctx.strokeStyle = "rgba(56, 189, 248, 0.5)";
+            ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+
+            ctx.fillStyle = "#7dd3fc";
+            ctx.font = "600 10px Inter, sans-serif";
+            ctx.fillText("Зона АЛ (Asian Range)", x1 + 6, y1 - 5);
           }
         }
-        if (aHigh > -Infinity) {
-          const x1 = xForIdx(box.startIdx);
-          const x2 = xForIdx(Math.min(box.endIdx, activeCandleIdx));
-          const y1 = yForPrice(aHigh);
-          const y2 = yForPrice(aLow);
-          ctx.fillStyle = "rgba(56, 189, 248, 0.14)";
-          ctx.fillRect(x1, y1, x2 - x1, y2 - y1);
-          ctx.strokeStyle = "rgba(56, 189, 248, 0.5)";
-          ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
 
-          ctx.fillStyle = "#7dd3fc";
-          ctx.font = "600 10px Inter, sans-serif";
-          ctx.fillText("Зона АЛ (Asian Range)", x1 + 6, y1 - 5);
-        }
-      }
+        if (activeCandleIdx >= idxFFStart + 2) {
+          const ff = dayData.ffBox;
+          let fHigh = -Infinity, fLow = Infinity;
+          for (let i = ff.startIdx; i <= Math.min(ff.endIdx, activeCandleIdx); i++) {
+            if (renderedCandles[i]) {
+              if (renderedCandles[i].high > fHigh) fHigh = renderedCandles[i].high;
+              if (renderedCandles[i].low < fLow) fLow = renderedCandles[i].low;
+            }
+          }
+          if (fHigh > -Infinity) {
+            const x1 = xForIdx(ff.startIdx);
+            const x2 = xForIdx(Math.min(ff.endIdx, activeCandleIdx));
+            const y1 = yForPrice(fHigh);
+            const y2 = yForPrice(fLow);
+            ctx.fillStyle = "rgba(245, 158, 11, 0.18)";
+            ctx.fillRect(x1, y1, x2 - x1, y2 - y1);
+            ctx.strokeStyle = "rgba(245, 158, 11, 0.75)";
+            ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
 
-      if (activeCandleIdx >= idxFFStart + 2) {
-        const ff = dayData.ffBox;
-        let fHigh = -Infinity, fLow = Infinity;
-        for (let i = ff.startIdx; i <= Math.min(ff.endIdx, activeCandleIdx); i++) {
-          if (renderedCandles[i]) {
-            if (renderedCandles[i].high > fHigh) fHigh = renderedCandles[i].high;
-            if (renderedCandles[i].low < fLow) fLow = renderedCandles[i].low;
+            ctx.fillStyle = "#fbbf24";
+            ctx.font = "600 10px Inter, sans-serif";
+            ctx.fillText("Манипуляция (ФФ)", x1 - 12, y2 + 13);
           }
         }
-        if (fHigh > -Infinity) {
-          const x1 = xForIdx(ff.startIdx);
-          const x2 = xForIdx(Math.min(ff.endIdx, activeCandleIdx));
-          const y1 = yForPrice(fHigh);
-          const y2 = yForPrice(fLow);
-          ctx.fillStyle = "rgba(245, 158, 11, 0.18)";
+
+        if (dayData.nyManipZone && activeCandleIdx >= dayData.nyManipZone.startIdx) {
+          const nz = dayData.nyManipZone;
+          const x1 = xForIdx(nz.startIdx);
+          const x2 = xForIdx(Math.min(nz.endIdx, activeCandleIdx));
+          const y1 = yForPrice(nz.high + modelOffset);
+          const y2 = yForPrice(nz.low + modelOffset);
+          ctx.fillStyle = "rgba(244, 63, 94, 0.20)";
           ctx.fillRect(x1, y1, x2 - x1, y2 - y1);
-          ctx.strokeStyle = "rgba(245, 158, 11, 0.75)";
+          ctx.strokeStyle = "rgba(244, 63, 94, 0.8)";
           ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
 
-          ctx.fillStyle = "#fbbf24";
+          ctx.fillStyle = "#fda4af";
           ctx.font = "600 10px Inter, sans-serif";
-          ctx.fillText("Манипуляция (ФФ)", x1 - 12, y2 + 13);
+          ctx.fillText("Манипуляция НЙ", x1, y2 + 13);
         }
+
+        drawImbalanceOverlayOnChart(xForIdx, yForPrice, renderedCandles, liveCandle.close, pairCfg);
+        drawMarketMakerOverlay(ctx, dayData, xForIdx, yForPrice, modelOffset, pairCfg, activeCandleIdx);
       }
 
-      if (dayData.nyManipZone && activeCandleIdx >= dayData.nyManipZone.startIdx) {
-        const nz = dayData.nyManipZone;
-        const x1 = xForIdx(nz.startIdx);
-        const x2 = xForIdx(Math.min(nz.endIdx, activeCandleIdx));
-        const y1 = yForPrice(nz.high + modelOffset);
-        const y2 = yForPrice(nz.low + modelOffset);
-        ctx.fillStyle = "rgba(244, 63, 94, 0.20)";
-        ctx.fillRect(x1, y1, x2 - x1, y2 - y1);
-        ctx.strokeStyle = "rgba(244, 63, 94, 0.8)";
-        ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+      const candleSlotW = plotW / visibleSlots;
+      const bodyW = Math.max(2.2, candleSlotW * 0.68);
 
-        ctx.fillStyle = "#fda4af";
-        ctx.font = "600 10px Inter, sans-serif";
-        ctx.fillText("Манипуляция НЙ", x1, y2 + 13);
-      }
-
-      drawImbalanceOverlayOnChart(xForIdx, yForPrice, renderedCandles, liveCandle.close, pairCfg);
-      drawMarketMakerOverlay(ctx, dayData, xForIdx, yForPrice, modelOffset, pairCfg, activeCandleIdx);
-
-      const candleSlotW = plotW / 288;
-      const bodyW = Math.max(1.8, candleSlotW * 0.68);
-
-      renderedCandles.forEach(c => {
-        const cx = xForIdx(c.index + 0.5);
+      displayCandles.forEach(c => {
+        if (c.slotIndex < viewStartSlot - 1 || c.slotIndex > viewEndSlot + 1) return;
+        const cx = xForSlot(c.slotIndex + 0.5);
         const yOpen = yForPrice(c.open);
         const yClose = yForPrice(c.close);
         const yHigh = yForPrice(c.high);
@@ -2967,7 +3162,9 @@
         ctx.fillRect(cx - bodyW / 2, top, bodyW, h);
       });
 
-      drawExpiryOverlayOnChart(xForIdx, yForPrice, padLeft, plotW);
+      if (tfKey === "1D") {
+        drawExpiryOverlayOnChart(xForIdx, yForPrice, padLeft, plotW);
+      }
 
       const liveY = yForPrice(liveCandle.close);
       ctx.strokeStyle = liveCandle.close >= liveCandle.open ? "rgba(38, 166, 154, 0.7)" : "rgba(239, 83, 80, 0.7)";
@@ -3066,6 +3263,59 @@
     renderMarketNews();
   });
 
+  document.querySelectorAll(".tf-btn[data-tf]").forEach(btn => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".tf-btn[data-tf]").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      chartViewState.timeframe = btn.dataset.tf;
+      chartViewState.zoom = 1;
+      chartViewState.panSlots = 0;
+    });
+  });
+
+  document.getElementById("resetZoomBtn").addEventListener("click", () => {
+    chartViewState.zoom = 1;
+    chartViewState.panSlots = 0;
+  });
+
+  document.getElementById("expandChartBtn").addEventListener("click", () => {
+    chartViewState.expanded = !chartViewState.expanded;
+    const wrapper = document.getElementById("chartWrapper");
+    const btn = document.getElementById("expandChartBtn");
+    wrapper.classList.toggle("is-expanded", chartViewState.expanded);
+    btn.textContent = chartViewState.expanded ? "✕ Свернуть" : "⛶ Увеличить";
+    resizeCanvas();
+  });
+
+  container.addEventListener("wheel", (e) => {
+    e.preventDefault();
+    const factor = e.deltaY < 0 ? 1.18 : 0.85;
+    chartViewState.zoom = Math.max(1, Math.min(8, chartViewState.zoom * factor));
+    if (chartViewState.zoom === 1) chartViewState.panSlots = 0;
+  }, { passive: false });
+
+  container.addEventListener("mousedown", (e) => {
+    if (!chartGeometry) return;
+    chartViewState.isDragging = true;
+    chartViewState.dragStartX = e.clientX;
+    chartViewState.dragStartPan = chartViewState.panSlots;
+    container.classList.add("is-dragging");
+  });
+
+  window.addEventListener("mousemove", (e) => {
+    if (!chartViewState.isDragging || !chartGeometry) return;
+    const dx = e.clientX - chartViewState.dragStartX;
+    const slotsDelta = -(dx / Math.max(1, chartGeometry.plotW)) * chartGeometry.visibleSlots;
+    chartViewState.panSlots = chartViewState.dragStartPan + slotsDelta;
+  });
+
+  window.addEventListener("mouseup", () => {
+    if (chartViewState.isDragging) {
+      chartViewState.isDragging = false;
+      container.classList.remove("is-dragging");
+    }
+  });
+
   document.querySelectorAll(".speed-btn").forEach(btn => {
     btn.addEventListener("click", () => {
       const prevSpeed = speedMultiplier;
@@ -3120,17 +3370,17 @@
     hoverMouse = { x, y };
 
     const pairCfg = getPairCfg();
-    if (!chartGeometry || renderedCandles.length === 0) return;
-    const { padLeft, plotW } = chartGeometry;
-    const idx = Math.floor(((x - padLeft) / plotW) * 288);
+    if (!chartGeometry || displayCandles.length === 0) return;
+    const { padLeft, plotW, viewStartSlot, visibleSlots } = chartGeometry;
+    const slotFloat = viewStartSlot + ((x - padLeft) / plotW) * visibleSlots;
+    const c = displayCandles.find(item => slotFloat >= item.slotIndex && slotFloat < item.slotIndex + 1);
 
-    if (idx >= 0 && idx < renderedCandles.length) {
-      const c = renderedCandles[idx];
+    if (c) {
       tooltip.style.display = "block";
       tooltip.style.left = `${Math.min(rect.width - 175, x + 14)}px`;
       tooltip.style.top = `${Math.max(10, y - 55)}px`;
       tooltip.innerHTML = `
-        <div style="color:#38bdf8;font-weight:600;margin-bottom:2px;">${pairCfg.label} • Киев: ${c.timeStr}</div>
+        <div style="color:#38bdf8;font-weight:600;margin-bottom:2px;">${pairCfg.label} (${getTimeframeConfig(chartViewState.timeframe).label}) • Киев: ${c.timeStr}</div>
         <div>Open:  <b>${c.open.toFixed(pairCfg.decimals)}</b></div>
         <div>High:  <b>${c.high.toFixed(pairCfg.decimals)}</b></div>
         <div>Low:   <b>${c.low.toFixed(pairCfg.decimals)}</b></div>
